@@ -1,4 +1,4 @@
-﻿namespace AutoCore.Game.Packets.Sector;
+namespace AutoCore.Game.Packets.Sector;
 
 using AutoCore.Game.Constants;
 using AutoCore.Game.Extensions;
@@ -54,6 +54,11 @@ public class CreateSimpleObjectPacket : BasePacket
     public int ItemTemplateId { get; set; }
 
     public override void Write(BinaryWriter writer)
+    {
+        Write(writer, true);
+    }
+
+    public void Write(BinaryWriter writer, bool includePadding)
     {
         writer.Write(CBID);
         writer.Write(CoidStore);
@@ -122,14 +127,22 @@ public class CreateSimpleObjectPacket : BasePacket
 
         writer.Write(ItemTemplateId);
 
-        writer.BaseStream.Position += 4;
+        if (includePadding)
+        {
+            writer.BaseStream.Position += 4;
+        }
     }
 
     public static void WriteEmptyPacket(BinaryWriter writer)
     {
+        WriteEmptyPacket(writer, true);
+    }
+
+    public static void WriteEmptyPacket(BinaryWriter writer, bool includePadding)
+    {
         // CBID -1 signals that it is an empty packet
         writer.Write(-1);
 
-        writer.BaseStream.Position += 208;
+        writer.BaseStream.Position += includePadding ? 212 : 208;
     }
 }

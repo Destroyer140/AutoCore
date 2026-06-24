@@ -1,9 +1,11 @@
 ﻿namespace AutoCore.Game.Entities;
 
+using System.Linq;
 using AutoCore.Game.Constants;
 using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Managers;
 using AutoCore.Game.Packets.Sector;
+using AutoCore.Game.Structures;
 using AutoCore.Utils;
 
 public enum ReactionType : byte
@@ -172,6 +174,9 @@ public class Reaction : ClonedObjectBase
             case ReactionType.Deactivate:
             case ReactionType.Enable:
             case ReactionType.Disable:
+            case ReactionType.Death:
+            case ReactionType.MakeInvincible:
+            case ReactionType.MakeNotInvincbile:
                 // These are primarily handled client-side
                 // The LogicStateChangePacket tells the client to activate/deactivate objects
                 return true;
@@ -189,12 +194,12 @@ public class Reaction : ClonedObjectBase
                 return HandleSetActiveObjective(activator);
 
             case ReactionType.GiveMission:
+                return HandleGiveMission(activator);
+
             case ReactionType.CompleteObjective:
             case ReactionType.FailMission:
             case ReactionType.AddMissionString:
             case ReactionType.DelMissionString:
-                // Mission-related reactions are primarily client-side
-                // Server will need to track mission state in the future
                 Logger.WriteLog(LogType.Debug, $"Mission reaction {Template.ReactionType} triggered for reaction {Template.COID}");
                 return true;
 
@@ -238,6 +243,41 @@ public class Reaction : ClonedObjectBase
                 Logger.WriteLog(LogType.Error, $"Unhandled reaction type: {Template.ReactionType} for reaction {Template.COID}!");
                 return true;
         }
+    }
+
+    private bool HandleGiveMission(ClonedObjectBase activator)
+    {
+        var missionId = Template.GenericVar1;
+        Logger.WriteLog(LogType.Debug,
+            "Mission reaction GiveMission triggered for reaction {0} mission={1}",
+            Template.COID,
+            missionId);
+
+        if (missionId <= 0)
+            return true;
+
+        var character = GetCharacterFromActivator(activator);
+        if (character == null)
+            return true;
+
+        if (character.CurrentQuests.Any(q => q.MissionId == missionId))
+        {
+            Logger.WriteLog(LogType.Debug,
+                "GiveMission: mission {0} already tracked for {1}",
+                missionId,
+                character.Name);
+            return true;
+        }
+
+        var quest = new CharacterQuest(missionId, 0);
+        quest.PopulateFromAssets();
+        character.CurrentQuests.Add(quest);
+        Logger.WriteLog(LogType.Debug,
+            "GiveMission: tracked mission {0} on server for {1}",
+            missionId,
+            character.Name);
+
+        return true;
     }
 
     private bool HandleGiveMissionDialog(ClonedObjectBase activator)
@@ -416,8 +456,26 @@ public class Reaction : ClonedObjectBase
         if (character != null)
         {
             Logger.WriteLog(LogType.Debug, $"SetActiveObjective reaction {Template.COID}: Setting active objective to {objectiveId} for character {character.Name}");
-            // TODO: Store active objective on character when mission tracking is implemented
-            // TODO: Give the player this mission if they don't have it yet
+
+            if (mission != null)
+            {
+                var objective = AssetManager.Instance.GetObjectiveById(objectiveId);
+                if (objective != null)
+                {
+                    var quest = character.CurrentQuests.FirstOrDefault(q => q.MissionId == mission.Id);
+                    if (quest == null)
+                    {
+                        Logger.WriteLog(LogType.Debug,
+                            "SetActiveObjective reaction {0}: mission {1} not granted yet — 0x206C only, no server track",
+                            Template.COID,
+                            mission.Id);
+                    }
+                    else
+                    {
+                        quest.ActiveObjectiveSequence = objective.Sequence;
+                    }
+                }
+            }
         }
         return true;
     }

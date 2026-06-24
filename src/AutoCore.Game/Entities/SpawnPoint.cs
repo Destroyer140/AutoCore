@@ -4,6 +4,7 @@ using AutoCore.Game.Constants;
 using AutoCore.Game.CloneBases;
 using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Managers;
+using AutoCore.Game.TNL.Ghost;
 using AutoCore.Utils;
 using System.Diagnostics;
 
@@ -98,6 +99,24 @@ public class SpawnPoint : ClonedObjectBase
         creature.SetMap(Map);
         creature.CreateGhost();
 
+        var cloneNpc = cloneBaseCreature?.CreatureSpecific?.IsNPC ?? 0;
+        // NPCs: omit PositionMask so the client snaps feet via SpawnOwner + map terrain (authoritative).
+        // Pushing server Y overrides client terrain placement and causes "in concrete" on uneven pads.
+        if (cloneNpc == 0)
+            creature.Ghost?.SetMaskBits(GhostObject.PositionMask);
+
+        if (cloneNpc != 0)
+        {
+            Logger.WriteLog(LogType.Debug,
+                "SpawnPoint.SpawnCreature: NPC CBID={0} coid={1} pos=({2:F1},{3:F1},{4:F1}) terrainOff={5:F2} spawnOwner={6}",
+                cbid,
+                creature.ObjectId.Coid,
+                creature.Position.X,
+                creature.Position.Y,
+                creature.Position.Z,
+                Template.TerrainOffset,
+                creature.SpawnOwner);
+        }
 
         return creature;
     }

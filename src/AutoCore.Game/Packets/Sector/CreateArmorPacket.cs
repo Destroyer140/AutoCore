@@ -1,4 +1,4 @@
-﻿namespace AutoCore.Game.Packets.Sector;
+namespace AutoCore.Game.Packets.Sector;
 
 using AutoCore.Game.CloneBases.Specifics;
 using AutoCore.Game.Constants;
@@ -15,7 +15,12 @@ public class CreateArmorPacket : CreateSimpleObjectPacket
 
     public override void Write(BinaryWriter writer)
     {
-        base.Write(writer);
+        Write(writer, true);
+    }
+
+    public void Write(BinaryWriter writer, bool includePadding)
+    {
+        base.Write(writer, includePadding);
 
         ArmorSpecific.Write(writer);
 
@@ -28,7 +33,12 @@ public class CreateArmorPacket : CreateSimpleObjectPacket
 
     public new static void WriteEmptyPacket(BinaryWriter writer)
     {
-        CreateSimpleObjectPacket.WriteEmptyPacket(writer);
+        WriteEmptyPacket(writer, true);
+    }
+
+    public new static void WriteEmptyPacket(BinaryWriter writer, bool includePadding)
+    {
+        CreateSimpleObjectPacket.WriteEmptyPacket(writer, includePadding);
 
         writer.BaseStream.Position += 128;
     }

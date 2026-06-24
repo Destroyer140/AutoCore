@@ -13,6 +13,11 @@ using AutoCore.Game.TNL.Ghost;
 
 public class Character : Creature
 {
+    private const int TutorialContinentId = 707;
+    // wad.xml map 707 areas 1–6; bit N = explored area id N.
+    private const uint TutorialContinentExploredBits = (1u << 1) | (1u << 2) | (1u << 3)
+        | (1u << 4) | (1u << 5) | (1u << 6);
+
     #region Properties
     #region Database Character Data
     private CharacterData DBData { get; set; }
@@ -57,13 +62,20 @@ public class Character : Creature
 
     // Mission tracking
     public List<CharacterQuest> CurrentQuests { get; } = new();
+    public HashSet<int> CompletedMissionIds { get; } = new();
+
+    /// <summary>
+    /// Set when server has dispatched tutorial GiveMission (0x206C) to this character.
+    /// Survives per-map ScheduleMissionSync resets; prevents duplicate client grants on re-entry.
+    /// </summary>
+    public bool TutorialGiveMissionDispatched { get; set; }
     #endregion
 
     public Character()
     {
-        // Add the starting mission (New Day Dawning!) by default
-        // Mission 554, with first objective (sequence 0) active
-        CurrentQuests.Add(new CharacterQuest(554, 0));
+        // Do NOT pre-seed mission 554 here. Client CVOGCharacter_IsMissionLoaded / GiveMission
+        // duplicate guard rejects GiveMission if extended packet already carried the quest blob.
+        // Tutorial grant comes from PerPlayerLoadTrigger -> reaction 14137 (0x206C).
     }
 
     public void SetOwningConnection(TNLConnection owningConnection)
@@ -142,7 +154,12 @@ public class Character : Creature
             charPacket.LastTownId = DBData.LastTownId;
             charPacket.LastStationMapId = DBData.LastStationMapId;
             charPacket.Level = DBData.Level;
-            charPacket.UsingVehicle = Map != null && !Map.MapData.ContinentObject.IsTown;
+            // fp4u baseline: mounted on open (non-town) maps, on-foot in towns. The prior
+            // `ContinentId != 707` override forced an on-foot (human) spawn on the tutorial map
+            // -> human->car flash. It was a failed "UsingVehicle=true skips the local-char link"
+            // theory; live-debug confirmed UsingVehicle does NOT affect client+0xE98. Reverted.
+            charPacket.UsingVehicle = Map != null
+                && !Map.MapData.ContinentObject.IsTown;
             charPacket.UsingTrailer = false;
             charPacket.IsPosessingCreature = false;
             charPacket.GMLevel = GMLevel;
@@ -156,12 +173,24 @@ public class Character : Creature
 
         if (packet is CreateCharacterExtendedPacket extendedCharPacket)
         {
-            extendedCharPacket.NumCompletedQuests = 0;
+            extendedCharPacket.CompletedQuestIds = CompletedMissionIds.ToList();
+            extendedCharPacket.NumCompletedQuests = extendedCharPacket.CompletedQuestIds.Count;
             extendedCharPacket.NumCurrentQuests = CurrentQuests.Count;
-            extendedCharPacket.CurrentQuests = CurrentQuests;
+            extendedCharPacket.CurrentQuests = CurrentQuests.ToList();
             extendedCharPacket.NumAchievements = 0;
             extendedCharPacket.NumDisciplines = 0;
             extendedCharPacket.NumSkills = 0;
+
+            // Ghidra FUN_008146b0 (0x2016): ContinentUnlocked -> FUN_00520890/FUN_005208c0.
+            // All-zero bits made FUN_00946c00 type-0x20 "You discovered %s!" fire on Rogers X (0x2072).
+            if (Map?.ContinentId == TutorialContinentId)
+            {
+                extendedCharPacket.ContinentUnlocked[0] = new CharacterExploration
+                {
+                    ContinentId = TutorialContinentId,
+                    ExploredBits = TutorialContinentExploredBits
+                };
+            }
 
             // Load FirstTimeFlags from Account
             if (OwningConnection?.Account != null)
@@ -182,7 +211,8 @@ public class Character : Creature
                 // #endregion
             }
 
-            AutoCore.Utils.Logger.WriteLog(AutoCore.Utils.LogType.Debug, $"Character.WriteToPacket: Sending {CurrentQuests.Count} current quests");
+            AutoCore.Utils.Logger.WriteLog(AutoCore.Utils.LogType.Debug,
+                $"Character.WriteToPacket: Extended char quests={extendedCharPacket.NumCurrentQuests}");
         }
     }
 

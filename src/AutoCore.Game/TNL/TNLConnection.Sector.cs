@@ -14,6 +14,8 @@ public partial class TNLConnection
 {
     private void HandleTransferFromGlobalPacket(BinaryReader reader)
     {
+        _sectorStage3Complete = false;
+
         var packet = new TransferFromGlobalPacket();
         packet.Read(reader);
 
@@ -96,14 +98,57 @@ public partial class TNLConnection
         ObjectLocalScopeAlways(character.Ghost);
         ObjectLocalScopeAlways(character.CurrentVehicle.Ghost);
 
+        // v59 experiment (send player's own char as base 0x2015) was REVERTED: it hung the client
+        // on the loading screen (world-client never created — probe client=NULL), proving the local
+        // player needs the 0x2016 extended data to load. So REQ#2 is NOT an opcode swap. Back to fp4u baseline.
         var charPacket = new CreateCharacterExtendedPacket();
         var vehiclePacket = new CreateVehicleExtendedPacket();
 
         character.WriteToPacket(charPacket);
         character.CurrentVehicle.WriteToPacket(vehiclePacket);
 
-        SendGamePacket(vehiclePacket);
-        SendGamePacket(charPacket);
+        MissionSyncLogger.Log(
+            "Stage3: CreateCharacterExtended char={0} UsingVehicle={1} map={2} charTfid={3} vehicleTfid={4} quests={5} build={6}",
+            character.Name,
+            charPacket.UsingVehicle,
+            character.Map?.ContinentId,
+            character.ObjectId,
+            character.CurrentVehicle?.ObjectId,
+            charPacket.NumCurrentQuests,
+            BuildInfo.MissionSyncBuildTag);
+
+        SetOutgoingPacketTag("stage3");
+        try
+        {
+            // Original fp4u spawn: vehicle first, then the 0x2016 extended char (already vehicle-mounted).
+            SendGamePacket(vehiclePacket);
+            SendGamePacket(charPacket);
+
+            // 0x206C/0x206B are gated on IsSectorStage3Complete — enable after char packet lands.
+            _sectorStage3Complete = true;
+        }
+        finally
+        {
+            ClearOutgoingPacketTag();
+        }
+
+        NetworkBurstLogger.LogEvent(
+            PlayerCoid,
+            character.Name,
+            $"stage3 map={character.Map?.ContinentId} spawnOwner={character.Map?.GetPlayerSpawnOwnerCoid() ?? -1} vehicle={character.CurrentVehicle?.ObjectId}");
+
+        Logger.WriteLog(LogType.Debug,
+            "TransferFromGlobalStage3: spawnOwner={0} quests={1}",
+            character.Map?.GetPlayerSpawnOwnerCoid() ?? -1,
+            character.CurrentQuests.Count);
+
+        SendSoloConvoyFullInfo(character, "stage3");
+
+        ScheduleMissionSync(character);
+
+        // Burst 0x20B7 hash before first grant tick — stagger alone caused ~10s grant (probe: 14137 MISS).
+        if (character.Map?.ContinentId == 707)
+            TryPrimeTutorialSectorHash(character, "stage3-burst");
     }
 
     private void HandleCreatureMovedPacket(BinaryReader reader)
@@ -120,6 +165,14 @@ public partial class TNLConnection
         packet.Read(reader);
 
         CurrentCharacter.CurrentVehicle.HandleMovement(packet);
+        OnPlayerVehicleMoved();
+    }
+
+    private void HandleStuntCompletePacket(BinaryReader reader)
+    {
+        var packet = new StuntCompletePacket();
+        packet.Read(reader);
+        LogStuntGateCoordinateProbe(packet);
     }
 
     private void HandleUpdateFirstTimeFlagsRequest(BinaryReader reader)
@@ -198,14 +251,42 @@ public partial class TNLConnection
         }
     }
 
+    private void HandleUseObjectPacket(BinaryReader reader)
+    {
+        if (CurrentCharacter == null)
+            return;
+
+        var packet = new UseObjectPacket();
+        try
+        {
+            packet.Read(reader);
+        }
+        catch (Exception ex)
+        {
+            Logger.WriteLog(LogType.Error, "HandleUseObjectPacket: parse failed: {0}", ex.Message);
+            return;
+        }
+
+        NpcInteractHandler.HandleUseObject(this, packet);
+    }
+
     private void HandleMissionDialogResponse(BinaryReader reader)
     {
-        // Source of truth: src/MISSION_DIALOG_CLIENT_ANALYSIS.md
-        // - MissionDialog (server→client): 0x206C (handled via GroupReactionCallPacket)
-        // - MissionDialog_Response (client→server): 0x206D
-        //
-        // NOTE: The exact 0x206D payload format is not yet fully reverse engineered.
-        // This handler uses our current best-effort parser and logs values for iterative refinement.
+        // Genesis.Shared: MissionDialogResponse = 0x206E (client OK on NPC mission dialog).
+        // Server→client dialog opener is MissionDialog = 0x206D (NpcMissionDialogPacket).
+
+        var payloadStart = reader.BaseStream.Position;
+        var payloadEnd = reader.BaseStream.Length;
+        var payloadSize = (int)(payloadEnd - payloadStart);
+        if (payloadSize > 0 && payloadSize <= 128)
+        {
+            var raw = reader.ReadBytes(payloadSize);
+            Logger.WriteLog(LogType.Debug,
+                "HandleMissionDialogResponse: raw payload ({0}): {1}",
+                raw.Length,
+                string.Join(' ', raw.Select(b => b.ToString("X2"))));
+            reader = new BinaryReader(new MemoryStream(raw));
+        }
 
         var packet = new MissionDialogResponsePacket();
 
@@ -215,26 +296,21 @@ public partial class TNLConnection
         }
         catch (Exception ex)
         {
-            Logger.WriteLog(LogType.Error, $"HandleMissionDialogResponse: Failed to parse packet: {ex}");
+            Logger.WriteLog(LogType.Error, "HandleMissionDialogResponse: parse failed: {0}", ex.Message);
             return;
         }
 
-        Logger.WriteLog(LogType.Debug, $"HandleMissionDialogResponse: MissionId={packet.MissionId}, MixedVar={packet.MixedVar}, MissionGiver={packet.MissionGiver}");
+        Logger.WriteLog(LogType.Debug,
+            "HandleMissionDialogResponse: mission={0} accepted={1} npc={2} payloadBytes={3}",
+            packet.MissionId,
+            packet.Accepted,
+            packet.MissionGiver.Coid,
+            payloadSize);
 
         if (CurrentCharacter == null)
             return;
 
-        // Best-effort: treat this as a mission accept/selection and ensure the mission exists in CurrentQuests.
-        if (packet.MissionId > 0 && !CurrentCharacter.CurrentQuests.Any(q => q.MissionId == packet.MissionId))
-        {
-            CurrentCharacter.CurrentQuests.Add(new CharacterQuest(packet.MissionId, 0));
-        }
-
-        // Refresh mission list UI (client is observed to request via ConvoyMissionsRequest).
-        SendGamePacket(new ConvoyMissionsResponsePacket
-        {
-            CurrentQuests = CurrentCharacter.CurrentQuests.ToList()
-        });
+        NpcInteractHandler.HandleMissionDialogResponse(this, packet);
     }
 
     private void HandleItemPickupPacket(BinaryReader reader)

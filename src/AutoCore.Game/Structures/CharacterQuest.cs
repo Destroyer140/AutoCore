@@ -1,5 +1,7 @@
 namespace AutoCore.Game.Structures;
 
+using AutoCore.Game.Managers;
+
 /// <summary>
 /// Represents a player's current quest/mission state.
 /// The client expects 72 bytes per quest in CreateCharacterExtendedPacket.
@@ -64,5 +66,20 @@ public class CharacterQuest
         }
 
         // Total: 4 + 1 + 1 + 2 + 64 = 72 bytes
+    }
+
+    public void PopulateFromAssets()
+    {
+        var mission = AssetManager.Instance.GetMission(MissionId);
+        if (mission == null)
+            return;
+
+        foreach (var objective in mission.Objectives.Values)
+        {
+            if (objective.Sequence >= MaxObjectives)
+                continue;
+
+            ObjectiveMax[objective.Sequence] = objective.CompleteCount > 0 ? objective.CompleteCount : 1;
+        }
     }
 }

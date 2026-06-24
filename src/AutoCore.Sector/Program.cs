@@ -27,6 +27,15 @@ public class Program : ExitableProgram
         var configRoot = builder.Build();
         configRoot.Bind(config);
 
+        Logger.UpdateConfig(config.LoggerConfig);
+        var dataDir = Path.GetDirectoryName(
+            config.CharDatabaseConnectionString.Replace("Data Source=", "", StringComparison.OrdinalIgnoreCase).Trim())
+            ?? ".";
+        MissionSyncLogger.SetLogPath(Path.Combine(dataDir, "mission_sync.log"));
+        NetworkBurstLogger.SetLogPath(Path.Combine(dataDir, "network_burst.log"));
+        PacketDebugLogger.SetLogPath(Path.Combine(dataDir, "packet_debug.log"));
+        PacketDebugLogger.SetDumpDirectory(Path.Combine(dataDir, "packet_dumps"));
+
         CharContext.InitializeConnectionString(config.CharDatabaseConnectionString);
         WorldContext.InitializeConnectionString(config.WorldDatabaseConnectionString);
 

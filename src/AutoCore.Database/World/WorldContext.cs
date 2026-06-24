@@ -34,7 +34,7 @@ public class WorldContext : DbContext
         context.Database.EnsureCreated();
     }
 
-    protected override void OnConfiguring(DbContextOptionsBuilder options) => options.UseMySql(ConnectionString, ServerVersion.AutoDetect(ConnectionString));
+    protected override void OnConfiguring(DbContextOptionsBuilder options) => DatabaseConnection.Configure(options, ConnectionString);
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

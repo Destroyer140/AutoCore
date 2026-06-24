@@ -1,6 +1,7 @@
 ﻿namespace AutoCore.Game.Managers;
 
 using System.Linq;
+using System.Text;
 using AutoCore.Database.World.Models;
 using AutoCore.Game.Constants;
 using AutoCore.Game.Entities;
@@ -19,7 +20,7 @@ public class ChatManager : Singleton<ChatManager>
 
         if (packet.Message.StartsWith('/'))
         {
-            HandleChatCommand(connection, packet.Message);
+            HandleChatCommand(connection, packet.Message, useGlobalChat: true);
             return;
         }
 
@@ -57,7 +58,7 @@ public class ChatManager : Singleton<ChatManager>
 
         if (packet.Message.StartsWith('/'))
         {
-            HandleChatCommand(connection, packet.Message);
+            HandleChatCommand(connection, packet.Message, useGlobalChat: false);
             return;
         }
 
@@ -66,7 +67,7 @@ public class ChatManager : Singleton<ChatManager>
         // TODO: later: handle chat commands and send the chat packet to the proper recipient(s)
     }
 
-    private void HandleChatCommand(TNLConnection connection, string command)
+    private void HandleChatCommand(TNLConnection connection, string command, bool useGlobalChat)
     {
         Logger.WriteLog(LogType.Debug, $"Conn {connection.Account.Name} sent chat command: {command}");
 
@@ -696,10 +697,26 @@ public class ChatManager : Singleton<ChatManager>
 
             default:
                 Logger.WriteLog(LogType.Debug, $"Unhandled chat command: {parts[0]}");
-                break;
+                return;
         }
 
-        respPacket.MessageLength = (short)respPacket.Message.Length;
+        if (string.IsNullOrEmpty(respPacket.Message))
+            return;
+
+        respPacket.MessageLength = (short)(Encoding.UTF8.GetByteCount(respPacket.Message) + 1);
+
+        if (useGlobalChat)
+        {
+            connection.SendGamePacket(new ChatPacket
+            {
+                ChatType = respPacket.ChatType,
+                IsGM = respPacket.IsGM,
+                Sender = respPacket.Sender,
+                Message = respPacket.Message,
+                MessageLength = respPacket.MessageLength
+            });
+            return;
+        }
 
         connection.SendGamePacket(respPacket);
     }

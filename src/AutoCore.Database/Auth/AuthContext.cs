@@ -59,5 +59,5 @@ public class AuthContext : DbContext
         }
     }
 
-    protected override void OnConfiguring(DbContextOptionsBuilder options) => options.UseMySql(ConnectionString, ServerVersion.AutoDetect(ConnectionString));
+    protected override void OnConfiguring(DbContextOptionsBuilder options) => DatabaseConnection.Configure(options, ConnectionString);
 }

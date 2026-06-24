@@ -36,6 +36,23 @@ public class Program : ExitableProgram
         var globalConfig = GetGlobalConfig();
         var sectorConfig = GetSectorConfig();
 
+        Logger.UpdateConfig(authConfig.LoggerConfig);
+        Logger.UpdateConfig(globalConfig.LoggerConfig);
+        Logger.UpdateConfig(sectorConfig.LoggerConfig);
+
+        var dataDir = Path.GetDirectoryName(
+            globalConfig.CharDatabaseConnectionString.Replace("Data Source=", "", StringComparison.OrdinalIgnoreCase).Trim())
+            ?? ".";
+        MissionSyncLogger.SetLogPath(Path.Combine(dataDir, "mission_sync.log"));
+        NetworkBurstLogger.SetLogPath(Path.Combine(dataDir, "network_burst.log"));
+        PacketDebugLogger.SetLogPath(Path.Combine(dataDir, "packet_debug.log"));
+        PacketDebugLogger.SetDumpDirectory(Path.Combine(dataDir, "packet_dumps"));
+        MissionSyncLogger.Log(
+            "Server START launcher pid={0} log={1} build={2}",
+            Environment.ProcessId,
+            MissionSyncLogger.LogPath,
+            BuildInfo.MissionSyncBuildTag);
+
         AuthContext.InitializeConnectionString(authConfig.AuthDatabaseConnectionString);
         CharContext.InitializeConnectionString(globalConfig.CharDatabaseConnectionString);
         WorldContext.InitializeConnectionString(globalConfig.WorldDatabaseConnectionString);

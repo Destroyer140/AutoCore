@@ -111,6 +111,10 @@ public enum GameOpcode : uint
     ItemDropResponse = 0x2058,
     SkillIncrement = 0x2059,
     AttributeIncrement = 0x205A,
+    /// <summary>
+    /// Client uses this opcode for mission add/remove deltas (Net_HandleMissionUpdate_0x205b).
+    /// Legacy name UnlockRegion is misleading; prefer MissionUpdatePacket.
+    /// </summary>
     UnlockRegion = 0x205B,
     ConvoyUpdate = 0x205C,
     QuestItemPickup = 0x205D,
@@ -139,24 +143,18 @@ public enum GameOpcode : uint
     GroupReactionCall = 0x206C,
     
     /// <summary>
-    /// MissionDialog (server→client) is opcode 0x206C and is handled via GroupReactionCall.
-    /// Kept as an alias for readability, but should not be used directly.
+    /// NPC mission dialog opener (server→client, opcode 0x206D).
+    /// Flat NpcMissionDialogPacket; client handler FUN_00815070.
+    /// Genesis.Shared Opcode.MissionDialog. Distinct from 0x206C GroupReactionCall GiveMission path.
     /// </summary>
-    [Obsolete("Use GroupReactionCall (0x206C). MissionDialog is an alias of the same opcode.", true)]
-    MissionDialog = 0x206C,
-    
+    MissionDialog = 0x206D,
+
     /// <summary>
-    /// MissionDialog_Response (client→server).
-    /// Client EMSG name: EMSG_Sector_MissionDialog_Response (index 0x6D = opcode 0x206D).
+    /// Mission dialog OK/accept (client→server, opcode 0x206E).
+    /// Client sets dialog+0x650 = 0x206E on OK (FUN_008abd70); Genesis.Shared Opcode.MissionDialogResponse.
+    /// Layout: pad(4) + missionId(i32) + accepted(bool) + pad(3) + npc TFID.
     /// </summary>
-    MissionDialogResponse = 0x206D,
-    
-    /// <summary>
-    /// Unknown / reserved in this emulator currently.
-    /// Previously (incorrectly) labeled as MissionDialogResponse.
-    /// </summary>
-    [Obsolete("Opcode 0x206E is not yet identified. Do not use.", true)]
-    Unknown206E = 0x206E,
+    MissionDialogResponse = 0x206E,
     
     ChoiceDialogResponse = 0x206F,
     CompleteDynamicObjective = 0x2070,

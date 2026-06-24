@@ -10,6 +10,8 @@ public class GroupReactionCallPacket : BasePacket
 
     private List<LogicStateChangePacket> Packets { get; } = new();
 
+    public int PacketCount => Packets.Count;
+
     public bool AddPacket(LogicStateChangePacket packet)
     {
         if (Packets.Count == 255)
@@ -19,7 +21,9 @@ public class GroupReactionCallPacket : BasePacket
         return true;
     }
 
-    // VERIFIED (see src/MISSION_DIALOG_CLIENT_ANALYSIS.md):
+    // VERIFIED (see AutoCore/Documentation/MISSION_DIALOG_CLIENT_ANALYSIS.md):
+    // TNL RPC carries opcode 0x206C separately; buffer is bit-packed payload only (skipOpcode).
+    // Client Net_ParseGroupReactionCall_Bitstream @ 0x6374F0 reads from RPC buffer byte 0.
     // Wire payload for opcode 0x206C (EMSG_Sector_MissionDialog) is bit-packed:
     // - count: 8 bits
     // - entries[count]:
@@ -42,9 +46,12 @@ public class GroupReactionCallPacket : BasePacket
             }
             else if (packet.Type == LogicStateChangeType.Reaction)
             {
+                // MCP @ 0x006374f0: u19 coid, u64 activator (coid u32 + global u32), then two flags.
+                // CVOGReaction_Lookup activator @ flat+0x18 uses both uints (FUN_004bb950), not a lone WriteFlag(Global).
                 stream.WriteInt((uint)packet.ReactionCoid, 19);
-                stream.Write(packet.Activator.Coid);
-                stream.WriteFlag(packet.Activator.Global);
+                stream.WriteInt((uint)(packet.Activator.Coid & 0xFFFFFFFF), 32);
+                stream.WriteInt(packet.Activator.Global ? 1u : 0u, 32);
+                stream.WriteFlag(false);
                 stream.WriteFlag(packet.SingleClientOnly);
             }
             else

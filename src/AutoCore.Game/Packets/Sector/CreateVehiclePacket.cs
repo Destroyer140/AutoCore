@@ -1,4 +1,4 @@
-﻿namespace AutoCore.Game.Packets.Sector;
+namespace AutoCore.Game.Packets.Sector;
 
 using AutoCore.Game.Constants;
 using AutoCore.Game.Extensions;
@@ -52,6 +52,12 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
     public int[] WeaponsCBID { get; } = new int[3];
     public string Name { get; set; }
 
+    /// <summary>
+    /// Login CreateVehicle keeps nested filled bodies unpadded (v19 hybrid).
+    /// Sector CreateVehicleExtended overrides to true — retail expects +4 on filled sub-objects.
+    /// </summary>
+    protected virtual bool NestedFilledUsesPadding => false;
+
     public override void Write(BinaryWriter writer)
     {
         base.Write(writer);
@@ -95,13 +101,15 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
         // Ornament
         writer.Write(GameOpcode.CreateSimpleObject);
 
+        var filledPad = NestedFilledUsesPadding;
+
         if (CreateOrnament != null)
         {
-            CreateOrnament.Write(writer);
+            CreateOrnament.Write(writer, filledPad);
         }
         else
         {
-            WriteEmptyPacket(writer);
+            WriteEmptyPacket(writer, false);
         }
 
         // RaceItem
@@ -109,11 +117,11 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
 
         if (CreateRaceItem != null)
         {
-            CreateRaceItem.Write(writer);
+            CreateRaceItem.Write(writer, filledPad);
         }
         else
         {
-            WriteEmptyPacket(writer);
+            WriteEmptyPacket(writer, false);
         }
 
         // PowerPlant
@@ -121,28 +129,28 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
 
         if (CreatePowerPlant != null)
         {
-            CreatePowerPlant.Write(writer);
+            CreatePowerPlant.Write(writer, filledPad);
         }
         else
         {
-            CreatePowerPlantPacket.WriteEmptyPacket(writer);
+            CreatePowerPlantPacket.WriteEmptyPacket(writer, false);
         }
 
         // WheelSet
         writer.Write(GameOpcode.CreateWheelSet);
 
-        CreateWheelSet.Write(writer);
+        CreateWheelSet.Write(writer, filledPad);
 
         // Armor
         writer.Write(GameOpcode.CreateArmor);
 
         if (CreateArmor != null)
         {
-            CreateArmor.Write(writer);
+            CreateArmor.Write(writer, filledPad);
         }
         else
         {
-            CreateArmorPacket.WriteEmptyPacket(writer);
+            CreateArmorPacket.WriteEmptyPacket(writer, false);
         }
 
         // MeleeWeapon
@@ -150,11 +158,11 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
 
         if (CreateWeaponMelee != null)
         {
-            CreateWeaponMelee.Write(writer);
+            CreateWeaponMelee.Write(writer, filledPad);
         }
         else
         {
-            CreateWeaponPacket.WriteEmptyPacket(writer);
+            CreateWeaponPacket.WriteEmptyPacket(writer, false);
         }
 
         // Front, Turret and Rear weapons
@@ -164,11 +172,11 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
 
             if (CreateWeapons[i] != null)
             {
-                CreateWeapons[i].Write(writer);
+                CreateWeapons[i].Write(writer, filledPad);
             }
             else
             {
-                CreateWeaponPacket.WriteEmptyPacket(writer);
+                CreateWeaponPacket.WriteEmptyPacket(writer, false);
             }
         }
 

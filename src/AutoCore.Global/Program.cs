@@ -27,6 +27,8 @@ public class Program : ExitableProgram
         var configRoot = builder.Build();
         configRoot.Bind(config);
 
+        Logger.UpdateConfig(config.LoggerConfig);
+
         CharContext.InitializeConnectionString(config.CharDatabaseConnectionString);
         WorldContext.InitializeConnectionString(config.WorldDatabaseConnectionString);
 

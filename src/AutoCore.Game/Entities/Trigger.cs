@@ -32,11 +32,24 @@ public class Trigger : GraphicsObject
         if (activator is null || activator.Map is null)
             return false;
 
-        if ((activator is Character || (activator is Vehicle playerVehicle && playerVehicle.GetSuperCharacter(false) != null)) && Template.TargetType != TriggerTargetType.Players)
+        if (activator is Character && Template.TargetType != TriggerTargetType.Players)
             return false;
 
-        if (activator is Vehicle && activator.GetSuperCharacter(false) == null && Template.TargetType != TriggerTargetType.Vehicles)
-            return false;
+        if (activator is Vehicle vehicle)
+        {
+            if (vehicle.GetSuperCharacter(false) != null)
+            {
+                if (Template.TargetType != TriggerTargetType.Players
+                    && Template.TargetType != TriggerTargetType.Vehicles)
+                {
+                    return false;
+                }
+            }
+            else if (Template.TargetType != TriggerTargetType.Vehicles)
+            {
+                return false;
+            }
+        }
 
         if (activator is Creature && Template.TargetType != TriggerTargetType.Creatures)
             return false;

@@ -14,6 +14,7 @@ using AutoCore.Game.Managers;
 using AutoCore.Game.Map;
 using AutoCore.Game.Packets.Sector;
 using AutoCore.Game.Structures;
+using AutoCore.Game.TNL;
 using AutoCore.Game.TNL.Ghost;
 
 public class Vehicle : SimpleObject
@@ -229,6 +230,7 @@ public class Vehicle : SimpleObject
         if (packet is CreateVehiclePacket vehiclePacket)
         {
             vehiclePacket.CoidCurrentOwner = DBData.CharacterCoid;
+            // Retail/github baseline: -1 on sector spawn. Non -1 ties to EnterPoint COID and can block physics init.
             vehiclePacket.CoidSpawnOwner = -1;
 
             for (var i = 0; i < 8; ++i)
@@ -364,7 +366,9 @@ public class Vehicle : SimpleObject
         Firing = packet.Firing;
 
 
-        Ghost.SetMaskBits(GhostObject.PositionMask);
+        var conn = Owner?.GetAsCharacter()?.OwningConnection as TNLConnection;
+        if (conn == null || !conn.ShouldSuppressVehicleGhostMovement())
+            Ghost.SetMaskBits(GhostObject.PositionMask);
 
         // Update target - check map first (for local NPCs/creatures), then ObjectManager (for global objects)
         if (Target != null)

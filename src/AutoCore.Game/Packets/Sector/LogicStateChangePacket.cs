@@ -32,6 +32,7 @@ public class LogicStateChangePacket : BasePacket
 
     public LogicStateChangePacket(long reactionCoid, TFID activator, bool singleClientOnly)
     {
+        Type = LogicStateChangeType.Reaction;
         ReactionCoid = reactionCoid;
         Activator = activator;
         SingleClientOnly = singleClientOnly;

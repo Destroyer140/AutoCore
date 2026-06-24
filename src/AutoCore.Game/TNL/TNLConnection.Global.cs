@@ -113,9 +113,14 @@ public partial class TNLConnection
             return;
         }
 
-        SendGamePacket(new ConvoyMissionsResponsePacket
-        {
-            CurrentQuests = CurrentCharacter.CurrentQuests.ToList()
-        });
+        var sectorConn = CurrentCharacter.OwningConnection;
+        if (sectorConn != null && sectorConn != this)
+            sectorConn.SendSoloConvoyFullInfo(CurrentCharacter, "journal");
+
+        SendGamePacket(ConvoyMissionsResponsePacket.FromCharacter(CurrentCharacter));
+
+        // First journal open before tutorial replay: nudge sector sync. After replay, 0x8010 alone is enough.
+        if (sectorConn != null && sectorConn != this && !sectorConn.IsTutorialMissionReplayDone)
+            sectorConn.RequestMissionJournalSync(force: true);
     }
 }

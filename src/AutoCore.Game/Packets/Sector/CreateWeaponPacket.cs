@@ -1,4 +1,4 @@
-﻿namespace AutoCore.Game.Packets.Sector;
+namespace AutoCore.Game.Packets.Sector;
 
 using AutoCore.Game.Constants;
 using AutoCore.Game.Structures;
@@ -26,7 +26,12 @@ public class CreateWeaponPacket : CreateSimpleObjectPacket
 
     public override void Write(BinaryWriter writer)
     {
-        base.Write(writer);
+        Write(writer, true);
+    }
+
+    public void Write(BinaryWriter writer, bool includePadding)
+    {
+        base.Write(writer, includePadding);
 
         writer.Write(VarianceRange);
         writer.Write(VarianceRefireRate);
@@ -57,7 +62,12 @@ public class CreateWeaponPacket : CreateSimpleObjectPacket
 
     public new static void WriteEmptyPacket(BinaryWriter writer)
     {
-        CreateSimpleObjectPacket.WriteEmptyPacket(writer);
+        WriteEmptyPacket(writer, true);
+    }
+
+    public new static void WriteEmptyPacket(BinaryWriter writer, bool includePadding)
+    {
+        CreateSimpleObjectPacket.WriteEmptyPacket(writer, includePadding);
 
         writer.BaseStream.Position += 176;
     }

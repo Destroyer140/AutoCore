@@ -191,6 +191,11 @@ public class AssetManager : Singleton<AssetManager>
         return null;
     }
 
+    public IEnumerable<Mission.Mission> GetAllMissions()
+    {
+        return WADLoader.Missions.Values;
+    }
+
     public Mission.Mission GetMissionByObjectiveId(int objectiveId)
     {
         foreach (var mission in WADLoader.Missions.Values)
@@ -199,6 +204,19 @@ public class AssetManager : Singleton<AssetManager>
             {
                 if (objective.ObjectiveId == objectiveId)
                     return mission;
+            }
+        }
+        return null;
+    }
+
+    public Mission.MissionObjective GetObjectiveById(int objectiveId)
+    {
+        foreach (var mission in WADLoader.Missions.Values)
+        {
+            foreach (var objective in mission.Objectives.Values)
+            {
+                if (objective.ObjectiveId == objectiveId)
+                    return objective;
             }
         }
         return null;

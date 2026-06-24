@@ -6,6 +6,8 @@ public class CreateVehicleExtendedPacket : CreateVehiclePacket
 {
     public override GameOpcode Opcode => GameOpcode.CreateVehicleExtended;
 
+    protected override bool NestedFilledUsesPadding => true;
+
     public short NumInventorySlots { get; set; }
     public ushort InventorySize { get; set; }
     public long[] InventoryCoids { get; } = new long[512];

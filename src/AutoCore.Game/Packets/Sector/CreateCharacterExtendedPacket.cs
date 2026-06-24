@@ -9,6 +9,7 @@ public class CreateCharacterExtendedPacket : CreateCharacterPacket
     public override GameOpcode Opcode => GameOpcode.CreateCharacterExtended;
 
     public int NumCompletedQuests { get; set; }
+    public List<int> CompletedQuestIds { get; set; } = new();
     public int NumCurrentQuests { get; set; }
     public List<CharacterQuest> CurrentQuests { get; set; } = new();
     public short NumAchievements { get; set; }
@@ -134,8 +135,8 @@ public class CreateCharacterExtendedPacket : CreateCharacterPacket
 
         if (NumCompletedQuests > 0)
         {
-            // TODO: write completed quests (int id[])
-            writer.BaseStream.Position += 4 * NumCompletedQuests;
+            foreach (var questId in CompletedQuestIds)
+                writer.Write(questId);
         }
 
         if (NumAchievements > 0)

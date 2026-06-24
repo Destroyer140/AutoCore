@@ -34,10 +34,13 @@ public class SpawnPointTemplate : GraphicsObjectTemplate
 
     public override ClonedObjectBase Create()
     {
+        var pos = Location.ToVector3();
+        pos.Y += TerrainOffset;
+
         var spawnPoint = new SpawnPoint(this)
         {
             Layer = Layer,
-            Position = Location.ToVector3(),
+            Position = pos,
             Rotation = Rotation
         };
 

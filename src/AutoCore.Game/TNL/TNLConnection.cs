@@ -31,6 +31,52 @@ public partial class TNLConnection : GhostConnection
     public Account Account { get; set; }
     public Character CurrentCharacter { get; set; }
 
+    /// <summary>True after TransferFromGlobalStage3 completes — client local character (+0xe98) exists.</summary>
+    private bool _sectorStage3Complete;
+    internal bool IsSectorStage3Complete => _sectorStage3Complete;
+
+    /// <summary>
+    /// Defer vehicle ghost scope/replication until client physics body (vehicle+0x3c) can finish init.
+    /// Ghidra: FUN_0053dee0 AV when vehicle+0x3c is NULL during per-frame transform sync.
+    /// </summary>
+    private const int VehiclePhysicsGuardMs = 4000;
+    private long _vehicleGhostScopeAfterMs;
+    private bool _vehicleGhostScoped;
+
+    internal bool ShouldSuppressVehicleGhostMovement() =>
+        _sectorStage3Complete && !_vehicleGhostScoped;
+
+    internal void BeginVehiclePhysicsGuard()
+    {
+        _vehicleGhostScoped = false;
+        _vehicleGhostScopeAfterMs = Environment.TickCount64 + VehiclePhysicsGuardMs;
+    }
+
+    internal void TryScopeVehicleGhostAfterPhysicsGuard()
+    {
+        if (_vehicleGhostScoped || !_sectorStage3Complete)
+            return;
+
+        if (Environment.TickCount64 < _vehicleGhostScopeAfterMs)
+            return;
+
+        var vehicleGhost = CurrentCharacter?.CurrentVehicle?.Ghost;
+        if (vehicleGhost == null)
+            return;
+
+        ObjectLocalScopeAlways(vehicleGhost);
+        _vehicleGhostScoped = true;
+        Logger.WriteLog(LogType.Debug,
+            "Stage3: vehicle ghost scoped after {0}ms physics guard",
+            VehiclePhysicsGuardMs);
+    }
+
+    /// <summary>Optional label for NetworkBurstLogger (e.g. mission-sync, journal).</summary>
+    private string _outgoingPacketTag;
+
+    internal void SetOutgoingPacketTag(string tag) => _outgoingPacketTag = tag;
+    internal void ClearOutgoingPacketTag() => _outgoingPacketTag = null;
+
     private SFragmentData FragmentGuaranteed { get; } = new();
     private SFragmentData FragmentNonGuaranteed { get; } = new();
     private SFragmentData FragmentGuaranteedOrdered { get; } = new();
@@ -55,6 +101,7 @@ public partial class TNLConnection : GhostConnection
 
     ~TNLConnection()
     {
+        ResetMissionSessionState();
         DeleteLocalGhosts();
 
         if (Account != null)
@@ -63,27 +110,50 @@ public partial class TNLConnection : GhostConnection
             Logger.WriteLog(LogType.Network, "Client ({0}) disconnected", PlayerCoid);
     }
 
+    public byte[] SerializeGamePacket(BasePacket packet, bool skipOpcode = false)
+    {
+        using var stream = new MemoryStream(0x4000);
+        using var writer = new BinaryWriter(stream);
+
+        if (!skipOpcode)
+            writer.Write(packet.Opcode);
+
+        packet.Write(writer);
+
+        // Many packets intentionally "skip" reserved bytes via `writer.BaseStream.Position += N`.
+        // With a MemoryStream, advancing Position does NOT automatically extend Length unless we do it.
+        stream.SetLength(stream.Position);
+        return stream.ToArray();
+    }
+
+    public byte[] SendGamePacketAndCapture(
+        BasePacket packet,
+        RPCGuaranteeType type = RPCGuaranteeType.RPCGuaranteedOrdered,
+        bool skipOpcode = false)
+    {
+        Logger.WriteLog(LogType.Network, "Outgoing Packet: {0}", packet.Opcode);
+        var arr = SerializeGamePacket(packet, skipOpcode);
+        SendGamePacketBytes(packet, arr, type);
+        return arr;
+    }
+
     public void SendGamePacket(BasePacket packet, RPCGuaranteeType type = RPCGuaranteeType.RPCGuaranteedOrdered, bool skipOpcode = false)
     {
         Logger.WriteLog(LogType.Network, "Outgoing Packet: {0}", packet.Opcode);
+        SendGamePacketBytes(packet, SerializeGamePacket(packet, skipOpcode), type);
+    }
 
-        byte[] arr;
+    private void SendGamePacketBytes(BasePacket packet, byte[] arr, RPCGuaranteeType type)
+    {
 
-        using (var stream = new MemoryStream(0x4000))
-        using (var writer = new BinaryWriter(stream))
+        if (type == RPCGuaranteeType.RPCGuaranteedOrdered && _sectorStage3Complete)
         {
-            if (!skipOpcode)
-                writer.Write(packet.Opcode);
-
-            packet.Write(writer);
-
-            // Many packets intentionally "skip" reserved bytes via `writer.BaseStream.Position += N`.
-            // With a MemoryStream, advancing Position does NOT automatically extend Length unless we do it.
-            // If we don't extend Length, `ToArray()` will return fewer bytes than `Position`, and
-            // downstream fragmentation will throw (and clients will see garbage/uninitialized fields).
-            stream.SetLength(stream.Position);
-
-            arr = stream.ToArray();
+            NetworkBurstLogger.Record(
+                PlayerCoid,
+                CurrentCharacter?.Name,
+                packet.Opcode.ToString(),
+                arr.Length,
+                _outgoingPacketTag);
         }
 
         var arrLength = (uint)arr.Length;
@@ -296,6 +366,14 @@ public partial class TNLConnection : GhostConnection
 
                 case GameOpcode.ItemPickup:
                     HandleItemPickupPacket(reader);
+                    break;
+
+                case GameOpcode.UseObject:
+                    HandleUseObjectPacket(reader);
+                    break;
+
+                case GameOpcode.StuntComplete:
+                    HandleStuntCompletePacket(reader);
                     break;
 
                 case GameOpcode.Firing:
@@ -531,6 +609,12 @@ public partial class TNLConnection : GhostConnection
 
     public override void OnConnectionTerminated(TerminationReason reason, string reasonString)
     {
+        _sectorStage3Complete = false;
+        _vehicleGhostScoped = false;
+        _vehicleGhostScopeAfterMs = 0;
+
+        NetworkBurstLogger.ClearConnection(PlayerCoid);
+
         if (CurrentCharacter != null)
         {
             CurrentCharacter.SetMap(null);
@@ -548,8 +632,24 @@ public partial class TNLConnection : GhostConnection
     {
         base.PrepareWritePacket();
 
+        if (!_sectorStage3Complete)
+            return;
+
+        TryScopeVehicleGhostAfterPhysicsGuard();
+
+        TryRunScheduledMissionSync();
+        TrySendPendingObjectiveState();
+        TrySendPendingMissionFinish();
+        TrySendPendingTurnInDialog();
+        TrySendPendingFollowUpDialog();
+
         if (Ghosting && CurrentCharacter != null && CurrentCharacter.CurrentVehicle != null && CurrentCharacter.CurrentVehicle.Map != null)
-            TriggerManager.Instance.CheckTriggersFor(CurrentCharacter?.CurrentVehicle);
+        {
+            TryFireTutorialGateProximityTrigger(CurrentCharacter);
+
+            if (!ShouldSuppressCollisionTriggers())
+                TriggerManager.Instance.CheckTriggersFor(CurrentCharacter?.CurrentVehicle);
+        }
     }
 
     public NetObject GetGhost() => GetScopeObject();

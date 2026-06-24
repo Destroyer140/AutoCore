@@ -8,6 +8,7 @@ using AutoCore.Game.CloneBases;
 using AutoCore.Game.Constants;
 using AutoCore.Game.Entities;
 using AutoCore.Game.Packets.Login;
+using AutoCore.Game.Packets.Debug;
 using AutoCore.Game.Packets.Sector;
 using AutoCore.Game.TNL;
 using AutoCore.Utils.Memory;
@@ -337,6 +338,8 @@ public class CharacterSelectionManager : Singleton<CharacterSelectionManager>
 
         character.WriteToPacket(createCharPacket);
         character.CurrentVehicle.WriteToPacket(createVehiclePacket);
+
+        VehiclePacketDebug.LogGlobalLogin(character.Name, createCharPacket, createVehiclePacket);
 
         client.SendGamePacket(createCharPacket);
         client.SendGamePacket(createVehiclePacket);
