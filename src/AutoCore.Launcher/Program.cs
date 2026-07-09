@@ -61,6 +61,9 @@ public class Program : ExitableProgram
         CharContext.EnsureCreated();
         WorldContext.EnsureCreated();
 
+        // Hard-purge legacy soft-deleted characters + any orphaned vehicle/simple_object rows on boot.
+        AutoCore.Game.Managers.CharacterSelectionManager.PurgeOrphans();
+
         if (!AssetManager.Instance.Initialize(globalConfig.GamePath, ServerType.Both, globalConfig.GameConfig.AllowMissingCBID))
         {
             Logger.WriteLog(LogType.Error, "Unable to initialize Asset Manager! Check the GamePath configuration.");

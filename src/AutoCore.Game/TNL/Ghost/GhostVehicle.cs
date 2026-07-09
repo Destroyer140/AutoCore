@@ -1,10 +1,11 @@
-﻿using TNL.Entities;
+using TNL.Entities;
 using TNL.Types;
 using TNL.Utils;
 
 namespace AutoCore.Game.TNL.Ghost;
 
 using AutoCore.Game.Entities;
+using AutoCore.Game.CloneBases;
 
 public class GhostVehicle : GhostObject
 {
@@ -79,39 +80,39 @@ public class GhostVehicle : GhostObject
 
             stream.Write(parentVehicle.Trim);
 
-            if (stream.WriteFlag(false)) // SpeedAdd != 1.0f
+            if (stream.WriteFlag(parentVehicle.SpeedAdd != 1.0f)) // SpeedAdd
             {
-                stream.WriteBits(32, BitConverter.GetBytes(0)); // SpeedAdd
+                stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.SpeedAdd));
             }
 
-            if (stream.WriteFlag(false)) // BrakesMaxTorqueFrontMultiplier != 1.0f
+            if (stream.WriteFlag(parentVehicle.BrakesMaxTorqueFrontMultiplier != 1.0f))
             {
-                stream.WriteBits(32, BitConverter.GetBytes(0)); // BrakesMaxTorqueFrontMultiplier
+                stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.BrakesMaxTorqueFrontMultiplier));
             }
 
-            if (stream.WriteFlag(false)) // BrakesMaxTorqueRearAdjustMultiplier != 1.0f
+            if (stream.WriteFlag(parentVehicle.BrakesMaxTorqueRearAdjustMultiplier != 1.0f))
             {
-                stream.WriteBits(32, BitConverter.GetBytes(0)); // BrakesMaxTorqueRearAdjustMultiplier
+                stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.BrakesMaxTorqueRearAdjustMultiplier));
             }
 
-            if (stream.WriteFlag(false)) // SteeringMaxAngleMultiplier != 1.0f
+            if (stream.WriteFlag(parentVehicle.SteeringMaxAngleMultiplier != 1.0f))
             {
-                stream.WriteBits(32, BitConverter.GetBytes(0)); // SteeringMaxAngleMultiplier
+                stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.SteeringMaxAngleMultiplier));
             }
 
-            if (stream.WriteFlag(false)) // SteeringFullSpeedLimitMultiplier != 1.0f
+            if (stream.WriteFlag(parentVehicle.SteeringFullSpeedLimitMultiplier != 1.0f))
             {
-                stream.WriteBits(32, BitConverter.GetBytes(0)); // SteeringFullSpeedLimitMultiplier
+                stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.SteeringFullSpeedLimitMultiplier));
             }
 
-            if (stream.WriteFlag(false)) // AVDCollisionSpinDampeningMultiplier != 1.0f
+            if (stream.WriteFlag(parentVehicle.AVDCollisionSpinDampeningMultiplier != 1.0f))
             {
-                stream.WriteBits(32, BitConverter.GetBytes(0)); // AVDCollisionSpinDampeningMultiplier
+                stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.AVDCollisionSpinDampeningMultiplier));
             }
 
-            if (stream.WriteFlag(false)) // AVDNormalSpinDampeningMultiplier != 1.0f
+            if (stream.WriteFlag(parentVehicle.AVDNormalSpinDampeningMultiplier != 1.0f))
             {
-                stream.WriteBits(32, BitConverter.GetBytes(0)); // AVDNormalSpinDampeningMultiplier
+                stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.AVDNormalSpinDampeningMultiplier));
             }
 
             if (stream.WriteFlag(false)) // TODO
@@ -200,7 +201,9 @@ public class GhostVehicle : GhostObject
             }
         }
 
-        if (stream.WriteFlag((updateMask & WheelSetMask) != 0))
+        // Null-guard: a dynamically-spawned vehicle (Create reaction) may have no WheelSet yet.
+        // Without this, a null WheelSet NullRefs here on the ghost tick and crashes the server.
+        if (stream.WriteFlag((updateMask & WheelSetMask) != 0 && parentVehicle.WheelSet != null))
         {
             stream.WriteInt((uint)parentVehicle.WheelSet.CBID, 20);
             stream.Write(parentVehicle.WheelSet.ObjectId.Coid);
@@ -228,7 +231,7 @@ public class GhostVehicle : GhostObject
             stream.WriteFlag(parentVehicle.WeaponRear.ObjectId.Global);
         }
 
-        if (stream.WriteFlag((updateMask & MeleeWeaponMask) != 0) && stream.WriteFlag(parentVehicle.WeaponRear != null))
+        if (stream.WriteFlag((updateMask & MeleeWeaponMask) != 0) && stream.WriteFlag(parentVehicle.WeaponMelee != null))
         {
             stream.WriteInt((uint)parentVehicle.WeaponMelee.CBID, 20);
             stream.Write(parentVehicle.WeaponMelee.ObjectId.Coid);
@@ -304,6 +307,11 @@ public class GhostVehicle : GhostObject
             stream.Write(parentVehicle.Rotation.Z);
             stream.Write(parentVehicle.Rotation.W);
 
+            // Velocity + angular velocity are written UNCONDITIONALLY here (the client's vehicle unpack
+            // expects exactly 3+3 floats — flagging them misaligns the stream and the client drops on
+            // its first vehicle ghost update). NOTE: even though these carry the real server velocity,
+            // the booster's +0x40 read stays zero for the LOCAL player — so the dead-velocity cause is
+            // NOT this wire field; it's how the client applies (or ignores) own-car ghost velocity.
             stream.Write(parentVehicle.Velocity.X);
             stream.Write(parentVehicle.Velocity.Y);
             stream.Write(parentVehicle.Velocity.Z);
@@ -345,7 +353,9 @@ public class GhostVehicle : GhostObject
 
         if (stream.WriteFlag((updateMask & HeatMask) != 0))
         {
-            stream.WriteBits(32, BitConverter.GetBytes(0)); // TODO
+            // Max heat from the equipped powerplant clonebase (PowerPlantSpecific.HeatMaximum); was hardcoded 0.
+            var maxHeat = (parentVehicle.PowerPlant?.CloneBaseObject as CloneBasePowerPlant)?.PowerPlantSpecific.HeatMaximum ?? 0;
+            stream.WriteBits(32, BitConverter.GetBytes(maxHeat));
         }
 
         if (stream.WriteFlag((updateMask & ShieldMaxMask) != 0))
@@ -358,9 +368,11 @@ public class GhostVehicle : GhostObject
             stream.WriteBits(32, BitConverter.GetBytes(0)); // Shield
         }
 
-        if (stream.WriteFlag((updateMask & PowerMask) != 0)) // TODO
+        if (stream.WriteFlag((updateMask & PowerMask) != 0))
         {
-            stream.WriteBits(32, BitConverter.GetBytes(100)); // Power
+            // Max power from the equipped powerplant clonebase (PowerPlantSpecific.PowerMaximum); was hardcoded 100.
+            var maxPower = (parentVehicle.PowerPlant?.CloneBaseObject as CloneBasePowerPlant)?.PowerPlantSpecific.PowerMaximum ?? 0;
+            stream.WriteBits(32, BitConverter.GetBytes(maxPower));
         }
 
         if (stream.WriteFlag((updateMask & TokenMask) != 0))

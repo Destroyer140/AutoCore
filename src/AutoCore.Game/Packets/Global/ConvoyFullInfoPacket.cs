@@ -43,23 +43,14 @@ public class ConvoyFullInfoPacket : BasePacket
         // Opcode at +0x00 from SendGamePacket; payload fields align at +0x08 after reserved dwords.
         writer.BaseStream.Position += 4;
 
-        writer.Write((int)(ConvoyId.Coid & 0xFFFFFFFF));
-        writer.Write(ConvoyId.Global ? 1 : 0);
-
+        // Client CVOGConvoy::InitFromClientPacket @0x005752c0 reads the convoy id as a full int64 @+0x08 and
+        // each member as an int64 (stride 8) @+0x10, then FetchAsCharacter by that coid. +0x0C / member+4 is
+        // the coid HIGH dword (0 for real coids), NOT a global flag — writing Global(=1) there corrupted the
+        // convoy + player-member coids so FetchAsCharacter missed (solo convoy broke on login/mission-sync).
+        // Write each coid as a full int64 (high=0); an int64 -1 remains the empty-member sentinel. (int64 fix)
+        writer.Write(ConvoyId.Coid);
         for (var i = 0; i < MemberSlots; i++)
-        {
-            var member = Members[i];
-            if (member.Coid == EmptyMemberCoid)
-            {
-                writer.Write(-1);
-                writer.Write(-1);
-            }
-            else
-            {
-                writer.Write((int)(member.Coid & 0xFFFFFFFF));
-                writer.Write(member.Global ? 1 : 0);
-            }
-        }
+            writer.Write(Members[i].Coid);
 
         // Leader slot @ +0x30
         writer.BaseStream.Position = 0x30;

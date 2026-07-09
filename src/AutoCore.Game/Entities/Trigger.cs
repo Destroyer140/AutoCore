@@ -21,6 +21,12 @@ public class Trigger : GraphicsObject
     public long LeftObject { get; set; }
     public long RightObject { get; set; }
 
+    /// <summary>
+    /// How many times this trigger instance has fired its reaction list. Compared against
+    /// <see cref="TriggerTemplate.ActivationCount"/> (-1 = unlimited) by <see cref="Managers.TriggerManager"/>.
+    /// </summary>
+    public int FireCount { get; set; }
+
     public Trigger(TriggerTemplate template)
         : base(GraphicsObjectType.GraphicsPhysics)
     {
@@ -82,6 +88,28 @@ public class Trigger : GraphicsObject
 
         return true;
     }
+
+    /// <summary>
+    /// Evaluates only this trigger's conditions (no target-type / distance check). Used for "remote"
+    /// logic triggers that fire when a watched logic variable changes rather than on player collision.
+    /// </summary>
+    public bool ConditionsPass(ClonedObjectBase activator)
+    {
+        if (Template.Conditions.Count == 0)
+            return true;
+
+        foreach (var condition in Template.Conditions)
+        {
+            var conditionSatisfied = condition.Check(activator);
+            if (conditionSatisfied && !Template.AllConditionsNeeded)
+                return true;
+
+            if (!conditionSatisfied && Template.AllConditionsNeeded)
+                return false;
+        }
+
+        return true;
+    }
 }
 
 public enum ConditionalType
@@ -122,11 +150,16 @@ public class TriggerConditional
 
     public bool Check(ClonedObjectBase activator)
     {
-        // TODO: Properly check conditions
-        //Debugger.Break();
+        // A condition compares two logic variables: var[LeftId] OP var[RightId] (both are variable
+        // ids — GhidraMCP-verified against the client condition evaluator FUN_00579160). Values come
+        // from the activating character's runtime logic-variable store.
+        var character = activator?.GetAsCharacter() ?? activator?.GetSuperCharacter(false);
+        var store = character?.EnsureLogicVariables();
+        if (store == null)
+            return false;
 
-        var leftValue = 0.0f;
-        var rightValue = 0.0f;
+        var leftValue = store.Get(LeftId);
+        var rightValue = store.Get(RightId);
 
         return Type switch
         {

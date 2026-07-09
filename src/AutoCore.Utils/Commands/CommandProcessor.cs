@@ -1,4 +1,4 @@
-﻿namespace AutoCore.Utils.Commands;
+namespace AutoCore.Utils.Commands;
 
 using AutoCore.Utils;
 
@@ -35,29 +35,36 @@ public static class CommandProcessor
     {
         var command = string.Empty;
 
-        if (Console.KeyAvailable)
+        try
         {
-            while (true)
-            {
-                var key = Console.ReadKey();
-                switch (key.Key)
-                {
-                    case ConsoleKey.Enter:
-                        return command;
-
-                    case ConsoleKey.Backspace:
-                        if (command.Length > 0)
-                            command = command[0..^1];
-                        break;
-
-                    default:
-                        command += key.KeyChar;
-                        break;
-                }
-            }
+            if (!Console.KeyAvailable)
+                return null;
+        }
+        catch (InvalidOperationException)
+        {
+            // Console input is redirected (e.g. running as background task)
+            Thread.Sleep(100);
+            return null;
         }
 
-        return null;
+        while (true)
+        {
+            var key = Console.ReadKey();
+            switch (key.Key)
+            {
+                case ConsoleKey.Enter:
+                    return command;
+
+                case ConsoleKey.Backspace:
+                    if (command.Length > 0)
+                        command = command[0..^1];
+                    break;
+
+                default:
+                    command += key.KeyChar;
+                    break;
+            }
+        }
     }
 
     public static void RegisterCommand(string name, Action<string[]> handler)

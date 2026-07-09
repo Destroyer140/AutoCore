@@ -4,6 +4,7 @@ using AutoCore.Game.Entities;
 using AutoCore.Game.Map;
 using AutoCore.Game.Packets.Sector;
 using AutoCore.Game.Structures;
+using AutoCore.Game.TNL;
 using AutoCore.Utils;
 using AutoCore.Utils.Memory;
 
@@ -121,6 +122,16 @@ public class MapManager : Singleton<MapManager>
 
     public bool TransferCharacterToMap(Character character, int continentId)
     {
+        // A transfer fired before the client's first movement = mid-entry. Its MapInfo would tear down
+        // the just-created avatar (mutant-login AV @0x8C7667). Defer it until the client settles (first
+        // movement), then it runs as a normal map change. See TNLConnection.ResetEntryMovementGate.
+        if (character?.OwningConnection is TNLConnection conn && conn.IsSectorStage3Complete && !conn.HasMovedSinceEntry)
+        {
+            Logger.WriteLog(LogType.Debug, $"Deferring mid-entry map transfer: char={character.Name} -> map={continentId} until client settles (avoids the mid-entry MapInfo avatar teardown)");
+            conn.DeferredEntryTransferMapId = continentId;
+            return true;
+        }
+
         try
         {
             var map = GetMap(continentId);

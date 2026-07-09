@@ -17,12 +17,21 @@ public class SimpleObject : GraphicsObject
     protected int[] Gadgets { get; set; }
     protected short MaxGadgets { get; set; }
     protected int TeamFaction { get; set; }
-    protected int Quantity { get; set; }
+    /// <summary>Stack quantity. Public so LootManager can merge same-CBID stackables into one object (H-5),
+    /// mirroring the client's auto-merge; flows into CreateSimpleObject so the client shows "xN".</summary>
+    public int Quantity { get; set; }
+
+    /// <summary>Clonebase-stackable flag (client GetIsStackable @0x513e70: SimpleObjectSpecific flags bit 0x40).
+    /// Used to choose recombine (merge) vs positional swap when a held item is dropped onto a same-CBID item.</summary>
+    public bool IsStackable => CloneBaseObject != null && (CloneBaseObject.SimpleObjectSpecific.Flags & 0x40) != 0;
     protected int HP { get; set; }
     protected int MaxHP { get; set; }
     protected int ItemTemplateId { get; set; }
-    protected byte InventoryPositionX { get; set; }
-    protected byte InventoryPositionY { get; set; }
+    // Public so the inventory model (CargoGrid) can set grid positions when placing items.
+    public byte InventoryPositionX { get; set; }
+    public byte InventoryPositionY { get; set; }
+    /// <summary>Last slot this module occupied before unequip (used to re-equip into the correct hardpoint).</summary>
+    public Inventory.EquipSlot? LastEquippedSlot { get; set; }
     protected byte SkillLevel1 { get; set; }
     protected byte SkillLevel2 { get; set; }
     protected byte SkillLevel3 { get; set; }

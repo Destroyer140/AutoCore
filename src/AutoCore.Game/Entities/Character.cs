@@ -45,6 +45,9 @@ public class Character : Creature
     public int LastStationMapId => DBData.LastStationMapId;
     public int LastStationId => DBData.LastStationId;
     public new byte Level => DBData.Level;
+
+    /// <summary>Persistent stat block (attributes, currency, xp, mana). Loaded/created in LoadFromDB.</summary>
+    public CharacterStats Stats { get; private set; }
     #endregion
 
     public override byte GetLevel() => Level;
@@ -63,6 +66,50 @@ public class Character : Creature
     // Mission tracking
     public List<CharacterQuest> CurrentQuests { get; } = new();
     public HashSet<int> CompletedMissionIds { get; } = new();
+
+    // Channeling (server-side progress bar for UseItem objectives with ProgressTime > 0, opcode 0x20AF).
+    // RE-verified (2026-07-06): client dispatcher FUN_0080be70 case 1 (FUN_007fd850) starts the bar from
+    // an objective CBID + requirement index; ProgressTime is consumed directly as seconds (no unit
+    // conversion observed in the bar-setup call, FUN_007fb690). Ended either by time elapsing (advance
+    // the objective normally) or by NpcInteractHandler/TNLConnection cancelling it (movement, new
+    // interaction) which sends SubAction=0 (client shows the requirement's interrupt text + hides the bar).
+    public int ChannelingMissionId { get; private set; }
+    public byte ChannelingSequence { get; private set; }
+    public long ChannelingEndDueMs { get; private set; }
+    public Vector3 ChannelingStartPosition { get; private set; }
+    public bool IsChanneling => ChannelingEndDueMs > 0;
+
+    public void StartChanneling(int missionId, byte sequence, float progressTimeSeconds, Vector3 startPosition)
+    {
+        ChannelingMissionId = missionId;
+        ChannelingSequence = sequence;
+        ChannelingEndDueMs = Environment.TickCount64 + (long)(progressTimeSeconds * 1000f);
+        ChannelingStartPosition = startPosition;
+    }
+
+    public void CancelChanneling()
+    {
+        ChannelingMissionId = 0;
+        ChannelingSequence = 0;
+        ChannelingEndDueMs = 0;
+    }
+
+    /// <summary>
+    /// Per-character runtime logic-variable store for the current map (drives trigger conditions).
+    /// Lazily (re)created when the character's map changes.
+    /// </summary>
+    public LogicVariableStore LogicVariables { get; private set; }
+
+    public LogicVariableStore EnsureLogicVariables()
+    {
+        if (Map == null)
+            return null;
+
+        if (LogicVariables == null || LogicVariables.Map != Map)
+            LogicVariables = new LogicVariableStore(Map, this);
+
+        return LogicVariables;
+    }
 
     /// <summary>
     /// Set when server has dispatched tutorial GiveMission (0x206C) to this character.
@@ -100,6 +147,14 @@ public class Character : Creature
 
         ClanMemberDBData = context.ClanMembers.Include(cm => cm.Clan).FirstOrDefault(cm => cm.CharacterCoid == coid);
 
+        Stats = context.CharacterStats.FirstOrDefault(s => s.CharacterCoid == coid);
+        if (Stats == null)
+        {
+            Stats = new CharacterStats { CharacterCoid = coid };
+            context.CharacterStats.Add(Stats);
+            context.SaveChanges();
+        }
+
         Position = new(DBData.PositionX, DBData.PositionY, DBData.PositionZ);
         Rotation = new(DBData.RotationX, DBData.RotationY, DBData.RotationZ, DBData.RotationW);
 
@@ -112,12 +167,70 @@ public class Character : Creature
         return true;
     }
 
+    /// <summary>Set and persist the character level (stored on the character row, not the stat block).</summary>
+    public void SetLevel(byte level)
+    {
+        DBData.Level = level;
+
+        using var context = new CharContext();
+        var row = context.Characters.FirstOrDefault(c => c.Coid == DBData.Coid);
+        if (row != null)
+        {
+            row.Level = level;
+            context.SaveChanges();
+        }
+    }
+
+    /// <summary>
+    /// Build a FULL <see cref="CharacterLevelPacket"/> (0x2017) snapshot from the persistent stat block.
+    /// Always send this rather than a partial packet so one field never clobbers the others.
+    /// </summary>
+    public CharacterLevelPacket BuildStatsPacket() => new CharacterLevelPacket
+    {
+        CharacterId = ObjectId,
+        Level = Level,
+        Currency = Stats.Currency,
+        Experience = Stats.Experience,
+        CurrentMana = Stats.CurrentMana,
+        MaxMana = Stats.MaxMana,
+        AttributeTech = Stats.AttributeTech,
+        AttributeCombat = Stats.AttributeCombat,
+        AttributeTheory = Stats.AttributeTheory,
+        AttributePerception = Stats.AttributePerception,
+        AttributePoints = Stats.AttributePoints,
+        SkillPoints = Stats.SkillPoints,
+        ResearchPoints = Stats.ResearchPoints,
+    };
+
+    /// <summary>Persist the in-memory <see cref="Stats"/> block back to the database.</summary>
+    public void SaveStats()
+    {
+        if (Stats == null)
+            return;
+
+        using var context = new CharContext();
+        context.CharacterStats.Update(Stats);
+        context.SaveChanges();
+    }
+
     public bool LoadCurrentVehicle(CharContext context, bool isInCharacterSelection = false)
     {
         CurrentVehicle = new();
         CurrentVehicle.SetOwner(this);
 
-        return CurrentVehicle.LoadFromDB(context, ActiveVehicleCoid, isInCharacterSelection);
+        var loaded = CurrentVehicle.LoadFromDB(context, ActiveVehicleCoid, isInCharacterSelection);
+
+        // Vehicle.cs never sets its own Faction/TeamFaction from clonebase data (a vehicle's "faction"
+        // isn't a meaningful concept of its own -- it should just match its driver's). Without this,
+        // Vehicle.Faction stays at its class default (0) while the character's is set from clonebase
+        // data above, so a nonzero character faction makes IsHostileFireTarget's `obj.Faction != Faction`
+        // check treat the player's OWN character as a hostile cone-fire target (confirmed live 2026-07-07:
+        // "Dest Criticals Dest for 1 Damage" -> character destroyed by its own weapon fire, which then
+        // broke NPC interaction until relog). See memory character-self-damage-bug.md.
+        if (loaded)
+            CurrentVehicle.Faction = Faction;
+
+        return loaded;
     }
 
     public override void CreateGhost()

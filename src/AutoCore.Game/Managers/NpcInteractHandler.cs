@@ -3,6 +3,7 @@ namespace AutoCore.Game.Managers;
 using AutoCore.Game.Constants;
 using AutoCore.Game.Entities;
 using AutoCore.Game.Map;
+using AutoCore.Game.Mission;
 using AutoCore.Game.Mission.Requirements;
 using AutoCore.Game.Packets.Global;
 using AutoCore.Game.Packets.Sector;
@@ -29,6 +30,11 @@ public static class NpcInteractHandler
     private static Dictionary<int, List<int>> _missionsByNpc;
     private static readonly object IndexLock = new();
 
+    // Client click-interact caps mouse-click range at DAT_00aaa6fc (25.0f); the 'X' hotkey path can
+    // fire UseObject without that check (RE: data/re_knowledge_base.md 2026-07-05 "objective use may
+    // fire from 90m+"). Server-side gate: 25f click range + 5f network/latency tolerance.
+    private const float MaxInteractDistance = 30f;
+
     public static void HandleUseObject(TNLConnection conn, UseObjectPacket packet)
     {
         var character = conn.CurrentCharacter;
@@ -42,6 +48,27 @@ public static class NpcInteractHandler
             packet.UseType,
             packet.Target,
             targetCoid);
+
+        if (targetCoid > 0)
+        {
+            var targetObj = character.Map.GetObjectByCoid(targetCoid);
+            var playerPos = character.CurrentVehicle?.Position ?? character.Position;
+            if (targetObj != null && playerPos.DistSq(targetObj.Position) > MaxInteractDistance * MaxInteractDistance)
+            {
+                Logger.WriteLog(LogType.Debug,
+                    "UseObject: rejected - char={0} target={1} out of range (dist={2:F1})",
+                    character.Name,
+                    targetCoid,
+                    System.Math.Sqrt(playerPos.DistSq(targetObj.Position)));
+                return;
+            }
+        }
+
+        // "useitem" objective: pressing X on a targeted world object (e.g. mission 3035's compressor
+        // 9301) completes the active use-item objective. Handle before the NPC path since the object
+        // isn't an NPC.
+        if (TryCompleteUseItemObjective(conn, character, targetCoid))
+            return;
 
         var npc = FindNpcByCoid(character.Map, targetCoid);
         if (npc == null)
@@ -242,6 +269,143 @@ public static class NpcInteractHandler
         return mission != null && mission.NPC == npcCbid;
     }
 
+    /// <summary>
+    /// Credits an active Kill objective when the player destroys a matching object (matched by CBID),
+    /// advancing/completing the objective via the standard objective-state path.
+    /// Returns true if a kill was credited — the caller should then destroy the object.
+    ///
+    /// This doubles as the damage gate for otherwise-indestructible mission targets (e.g. the
+    /// "Destroy the condenser" GraphicsObject): if the attacker has no active Kill objective whose
+    /// TargetCBID matches the object, this returns false and the object is left untouched. That keeps
+    /// non-objective objects — and the SAME object during an earlier phase (e.g. the teal "shut down"
+    /// step, whose active objective is a UseItem, not a Kill) — safe from accidental destruction/softlock.
+    /// </summary>
+    /// <summary>
+    /// Side-effect-free check: does this target's CBID match an active Kill/destroy objective for the
+    /// character? Used by server cone acquisition to include mission-destroyable world objects (which
+    /// often have no real HP) without crediting — the actual credit+destroy happens on hit via
+    /// <see cref="TryCreditKillObjectiveTarget"/>. Scenery with no matching objective returns false.
+    /// </summary>
+    public static bool IsKillObjectiveTarget(Character character, ClonedObjectBase target)
+    {
+        if (character == null || target == null || target.CBID <= 0)
+            return false;
+
+        foreach (var quest in character.CurrentQuests.ToList())
+        {
+            var mission = AssetManager.Instance.GetMission(quest.MissionId);
+            if (mission == null)
+                continue;
+
+            if (!mission.Objectives.TryGetValue(quest.ActiveObjectiveSequence, out var objective))
+                continue;
+
+            if (objective.Requirements.OfType<ObjectiveRequirementKill>()
+                .Any(k => k.TargetCBID > 0 && k.TargetCBID == target.CBID))
+                return true;
+        }
+
+        return false;
+    }
+
+    public static bool TryCreditKillObjectiveTarget(TNLConnection conn, Character character, ClonedObjectBase target)
+    {
+        if (conn == null || character == null || target == null)
+            return false;
+
+        var targetCbid = target.CBID;
+        if (targetCbid <= 0)
+            return false;
+
+        foreach (var quest in character.CurrentQuests.ToList())
+        {
+            var mission = AssetManager.Instance.GetMission(quest.MissionId);
+            if (mission == null)
+                continue;
+
+            var seq = quest.ActiveObjectiveSequence;
+            if (!mission.Objectives.TryGetValue(seq, out var objective))
+                continue;
+
+            ObjectiveRequirementKill kill = null;
+            foreach (var k in objective.Requirements.OfType<ObjectiveRequirementKill>())
+            {
+                if (k.TargetCBID > 0 && k.TargetCBID == targetCbid)
+                {
+                    kill = k;
+                    break;
+                }
+
+                // Diagnostic: an active Kill objective whose CBID doesn't match what was shot.
+                // Reveals whether the mission's TargetCBID equals the object's CBID (e.g. condenser 7431).
+                Logger.WriteLog(LogType.Debug,
+                    "NpcInteract: kill-objective near-miss mission={0} seq={1} TargetCBID={2} vs shot cbid={3}",
+                    quest.MissionId, seq, k.TargetCBID, targetCbid);
+            }
+            if (kill == null)
+                continue;
+
+            if (seq < 0 || seq >= quest.ObjectiveProgress.Length)
+                continue;
+
+            var required = kill.NumToKill > 0 ? kill.NumToKill : Math.Max(1, quest.ObjectiveMax[seq]);
+            quest.ObjectiveProgress[seq] = Math.Min(required, quest.ObjectiveProgress[seq] + 1);
+
+            Logger.WriteLog(LogType.Debug,
+                "NpcInteract: kill-credit mission={0} seq={1} targetCbid={2} progress={3}/{4}",
+                quest.MissionId, seq, targetCbid, quest.ObjectiveProgress[seq], required);
+
+            // Update kill progress on the client: write the slot float AND set the requirement's bitmask
+            // bit so Net_HandleObjectiveState_0x2071 (@0x809460) refreshes the journal/done-check for it.
+            // (RE: the 0x2071 handler only calls a requirement's UI/done vtbl+0x20 for bits set in the
+            // bitmask. v89 used bitmask 0 -> slot written but never refreshed; and a follow-up legacy
+            // SendObjectiveState wrote its int fields over the slot floats -> stuck at 0/N. Use slot
+            // progress WITH the requirement bit, and finish via 0x2070 like patrol — no legacy update.)
+            if (kill.FirstStateSlot < ObjectiveStatePacket.SlotCount)
+            {
+                var reqBit = objective.Requirements.IndexOf(kill);
+                if (reqBit < 0)
+                    reqBit = 0;
+
+                var progressPacket = new ObjectiveStatePacket
+                {
+                    ObjectiveBitmask = 1u << reqBit,
+                    MissionId = objective.ObjectiveId,
+                    UseSlotProgress = true,
+                };
+                progressPacket.SlotProgress[kill.FirstStateSlot] = quest.ObjectiveProgress[seq];
+                conn.SendGamePacket(progressPacket);
+            }
+
+            if (quest.ObjectiveProgress[seq] < required)
+                return true; // more kills needed; progress shown, objective stays active
+
+            // Objective satisfied -> finish it on the client via 0x2070 CompleteDynamicObjective (same as
+            // the patrol/useitem advance), then advance the sequence, or complete the mission if last.
+            var hasNext = mission.Objectives.Values.Any(o => o.Sequence > seq);
+            if (hasNext)
+            {
+                conn.SendGamePacket(new CompleteDynamicObjectivePacket
+                {
+                    MissionId = quest.MissionId,
+                    ObjectiveId = objective.ObjectiveId,
+                });
+                quest.ActiveObjectiveSequence = mission.Objectives.Values
+                    .Where(o => o.Sequence > seq)
+                    .Min(o => o.Sequence);
+                return true;
+            }
+
+            quest.State = 1;
+            character.CompletedMissionIds.Add(quest.MissionId);
+            SendMissionCompletion(conn, character, quest);
+            character.CurrentQuests.Remove(quest);
+            return true;
+        }
+
+        return false;
+    }
+
     private static bool HasDeliverTurnIn(CharacterQuest quest, int npcCbid)
     {
         var mission = AssetManager.Instance.GetMission(quest.MissionId);
@@ -336,6 +500,266 @@ public static class NpcInteractHandler
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Client opcode 0x20B3 (AutoPatrol): the client reports it reached the active patrol objective's
+    /// waypoint (sent every tick while within AutoCompleteDistance of the GenericTarget). The server
+    /// verifies proximity to that target and, if reached, advances the patrol objective to the next
+    /// waypoint (or completes the mission after the last). Sending the new objective state retargets
+    /// the client's waypoint arrow and stops the resend. No payload parse needed (server-authoritative
+    /// proximity check; framing is per-packet).
+    /// </summary>
+    internal static void HandleAutoPatrol(TNLConnection conn)
+    {
+        var character = conn.CurrentCharacter;
+        var vehicle = character?.CurrentVehicle;
+        if (vehicle == null || character.Map == null)
+            return;
+
+        foreach (var quest in character.CurrentQuests.ToList())
+        {
+            if (character.CompletedMissionIds.Contains(quest.MissionId))
+                continue;
+
+            var mission = AssetManager.Instance.GetMission(quest.MissionId);
+            if (mission == null
+                || !mission.Objectives.TryGetValue(quest.ActiveObjectiveSequence, out var objective))
+            {
+                continue;
+            }
+
+            var patrol = objective.Requirements.OfType<ObjectiveRequirementPatrol>().FirstOrDefault();
+            if (patrol == null || !patrol.AutoComplete)
+                continue;
+
+            var targetCoid = patrol.GenericTargets.FirstOrDefault(t => t > 0);
+            if (targetCoid <= 0 || !TryGetMapObjectPosition(character.Map, targetCoid, out var targetPos))
+                continue;
+
+            var radius = patrol.AutoCompleteDistance > 0 ? patrol.AutoCompleteDistance : 25f;
+            if (vehicle.Position.DistSq(targetPos) > radius * radius)
+                continue;
+
+            var seq = quest.ActiveObjectiveSequence;
+            var hasNext = mission.Objectives.Values.Any(o => o.Sequence > seq);
+            MissionSyncLogger.Log(
+                "AutoPatrol: mission={0} seq={1} objId={2} target={3} reached -> {4} (0x2070)",
+                quest.MissionId,
+                seq,
+                objective.ObjectiveId,
+                targetCoid,
+                hasNext ? "advance" : "complete");
+
+            if (hasNext)
+            {
+                // Finish this sub-objective on the client (0x2070 CompleteDynamicObjective): the client
+                // advances its active objective and retargets the waypoint arrow to the next target
+                // (verified in Net_HandleCompleteDynamicObjective_0x2070 @0x80ff00). The server advances
+                // its own sequence so the next AutoPatrol proximity-checks the correct target.
+                conn.SendGamePacket(new CompleteDynamicObjectivePacket
+                {
+                    MissionId = quest.MissionId,
+                    ObjectiveId = objective.ObjectiveId,
+                });
+                quest.ActiveObjectiveSequence = mission.Objectives.Values
+                    .Where(o => o.Sequence > seq)
+                    .Min(o => o.Sequence);
+            }
+            else
+            {
+                // Last objective: SendMissionCompletion sends the 0x2070 finish + rewards.
+                quest.State = 1;
+                character.CompletedMissionIds.Add(quest.MissionId);
+                SendMissionCompletion(conn, character, quest);
+                character.CurrentQuests.Remove(quest);
+            }
+
+            return;
+        }
+    }
+
+    /// <summary>
+    /// "useitem" objective (interact with a targeted world object): when the player presses X on the
+    /// object that matches the active objective's PrimaryCOID/PrimaryCBID, advance it (same 0x2070
+    /// advance as patrol) or complete the mission if it was the last objective. Returns true if this
+    /// UseObject was consumed by a use-item objective.
+    ///
+    /// If the requirement has ProgressTime > 0, this starts a server-tracked channel (opcode 0x20AF)
+    /// instead of completing immediately - see <see cref="TryTickChanneling"/> for the completion path.
+    /// </summary>
+    private static bool TryCompleteUseItemObjective(TNLConnection conn, Character character, long targetCoid)
+    {
+        foreach (var quest in character.CurrentQuests.ToList())
+        {
+            if (character.CompletedMissionIds.Contains(quest.MissionId))
+                continue;
+
+            var mission = AssetManager.Instance.GetMission(quest.MissionId);
+            if (mission == null
+                || !mission.Objectives.TryGetValue(quest.ActiveObjectiveSequence, out var objective))
+            {
+                continue;
+            }
+
+            var useItem = objective.Requirements.OfType<ObjectiveRequirementUseItem>().FirstOrDefault();
+            if (useItem == null)
+                continue;
+
+            var matches = (useItem.PrimaryItem > 0 && useItem.PrimaryItem == targetCoid)
+                || (useItem.PrimaryCBID > 0 && MapObjectHasCbid(character.Map, targetCoid, useItem.PrimaryCBID));
+            if (!matches)
+                continue;
+
+            if (useItem.ProgressTime > 0 && !character.IsChanneling)
+            {
+                var reqIndex = objective.Requirements.IndexOf(useItem);
+                var startPos = character.CurrentVehicle?.Position ?? character.Position;
+                character.StartChanneling(quest.MissionId, quest.ActiveObjectiveSequence, useItem.ProgressTime, startPos);
+
+                conn.SendGamePacket(new ProgressBarPacket
+                {
+                    Show = true,
+                    ObjectiveCbid = objective.ObjectiveId,
+                    RequirementIndex = (byte)Math.Max(0, reqIndex),
+                });
+
+                MissionSyncLogger.Log(
+                    "UseItem: mission={0} seq={1} objId={2} started channel duration={3}s",
+                    quest.MissionId,
+                    quest.ActiveObjectiveSequence,
+                    objective.ObjectiveId,
+                    useItem.ProgressTime);
+
+                return true;
+            }
+
+            AdvanceOrCompleteUseItemObjective(conn, character, quest, mission, objective, targetCoid);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Completes the shared "advance to next objective, or finish the mission" logic used by both the
+    /// immediate (ProgressTime == 0) and channeled (ProgressTime > 0, see <see cref="TryTickChanneling"/>)
+    /// UseItem paths.
+    /// </summary>
+    private static void AdvanceOrCompleteUseItemObjective(
+        TNLConnection conn,
+        Character character,
+        CharacterQuest quest,
+        Mission mission,
+        MissionObjective objective,
+        long targetCoid)
+    {
+        var seq = quest.ActiveObjectiveSequence;
+        var hasNext = mission.Objectives.Values.Any(o => o.Sequence > seq);
+        MissionSyncLogger.Log(
+            "UseItem: mission={0} seq={1} objId={2} used object {3} -> {4}",
+            quest.MissionId,
+            seq,
+            objective.ObjectiveId,
+            targetCoid,
+            hasNext ? "advance" : "complete");
+
+        if (hasNext)
+        {
+            conn.SendGamePacket(new CompleteDynamicObjectivePacket
+            {
+                MissionId = quest.MissionId,
+                ObjectiveId = objective.ObjectiveId,
+            });
+            quest.ActiveObjectiveSequence = mission.Objectives.Values
+                .Where(o => o.Sequence > seq)
+                .Min(o => o.Sequence);
+        }
+        else
+        {
+            quest.State = 1;
+            character.CompletedMissionIds.Add(quest.MissionId);
+            SendMissionCompletion(conn, character, quest);
+            character.CurrentQuests.Remove(quest);
+        }
+    }
+
+    // Channeling is interrupted if the character moves more than this far from where it started
+    // (RE: client cancels on player movement per Gemini's report; exact client-side threshold not
+    // independently verified this session, 0.3 units is a conservative starting value).
+    private const float ChannelingMoveCancelDistance = 0.3f;
+
+    /// <summary>
+    /// Per-connection channeling tick, called from TNLConnection.PrepareWritePacket (same idiom as the
+    /// other TryXxx pending-state checks there). Cancels the active channel if the character moved too
+    /// far from the start position, otherwise completes the use-item objective once the duration elapses.
+    /// </summary>
+    internal static void TryTickChanneling(TNLConnection conn)
+    {
+        var character = conn.CurrentCharacter;
+        if (character == null || !character.IsChanneling)
+            return;
+
+        var vehicle = character.CurrentVehicle;
+        var currentPos = vehicle?.Position ?? character.Position;
+        if (currentPos.DistSq(character.ChannelingStartPosition) > ChannelingMoveCancelDistance * ChannelingMoveCancelDistance)
+        {
+            CancelChanneling(conn, character, "moved");
+            return;
+        }
+
+        if (Environment.TickCount64 < character.ChannelingEndDueMs)
+            return;
+
+        var missionId = character.ChannelingMissionId;
+        var seq = character.ChannelingSequence;
+        character.CancelChanneling();
+
+        var quest = character.CurrentQuests.FirstOrDefault(q => q.MissionId == missionId);
+        var mission = AssetManager.Instance.GetMission(missionId);
+        if (quest == null || mission == null || quest.ActiveObjectiveSequence != seq
+            || !mission.Objectives.TryGetValue(seq, out var objective))
+        {
+            // Mission/objective state changed out from under the channel (e.g. abandoned, or advanced
+            // some other way) - nothing to complete.
+            return;
+        }
+
+        AdvanceOrCompleteUseItemObjective(conn, character, quest, mission, objective, targetCoid: -1);
+    }
+
+    /// <summary>Cancels an in-progress channel: sends SubAction=0 (client shows the interrupt text and
+    /// hides the bar) and clears server-side channeling state.</summary>
+    private static void CancelChanneling(TNLConnection conn, Character character, string reason)
+    {
+        character.CancelChanneling();
+        conn.SendGamePacket(new ProgressBarPacket { Show = false });
+        Logger.WriteLog(LogType.Debug, "Channeling cancelled for {0}: {1}", character.Name, reason);
+    }
+
+    private static bool MapObjectHasCbid(SectorMap map, long coid, int cbid)
+    {
+        var obj = map.GetObjectByCoid(coid);
+        return obj != null && obj.CBID == cbid;
+    }
+
+    private static bool TryGetMapObjectPosition(SectorMap map, long coid, out Vector3 position)
+    {
+        var tfid = new TFID(coid, false);
+        if (map.Triggers.TryGetValue(tfid, out var trigger))
+        {
+            position = trigger.Position;
+            return true;
+        }
+
+        if (map.Objects.TryGetValue(tfid, out var obj))
+        {
+            position = obj.Position;
+            return true;
+        }
+
+        position = default;
+        return false;
     }
 
     private static void GrantMission(TNLConnection conn, Character character, int missionId)

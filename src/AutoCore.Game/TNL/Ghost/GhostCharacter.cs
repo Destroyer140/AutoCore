@@ -1,4 +1,4 @@
-﻿using TNL.Entities;
+using TNL.Entities;
 using TNL.Types;
 using TNL.Utils;
 
@@ -133,8 +133,19 @@ public class GhostCharacter : GhostObject
 
     public override void PerformScopeQuery(GhostConnection connection)
     {
-        // TODO: get map, every entity should be in scope for now
+        if (Parent == null || Parent.Map == null)
+            return;
+
+        var character = Parent as Character;
+        var ownCharGhost = character?.Ghost;
+        var ownVehGhost = character?.CurrentVehicle?.Ghost;
+
         foreach (var ghost in Parent.Map.ObjectsInRange(this))
+        {
+            if (ghost == ownCharGhost || ghost == ownVehGhost)
+                continue;
+
             connection.ObjectInScope(ghost);
+        }
     }
 }

@@ -75,6 +75,16 @@ public class GLMLoader
 
     public BinaryReader GetReader(string fileName) => new(GetStream(fileName), Encoding.UTF8, false);
 
+    /// <summary>All file entry names across every loaded GLM archive (deduplicated).</summary>
+    public IEnumerable<string> GetAllFileNames()
+    {
+        var seen = new HashSet<string>();
+        foreach (var glmEntry in GLMEntries.Values)
+            foreach (var name in glmEntry.FileEntries.Keys)
+                if (seen.Add(name))
+                    yield return name;
+    }
+
     public bool CanGetReader(string fileName)
     {
         if (GLMEntries.TryGetValue(MiscGLM, out var miscGlmEntry))

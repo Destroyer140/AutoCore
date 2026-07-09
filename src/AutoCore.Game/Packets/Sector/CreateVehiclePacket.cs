@@ -60,9 +60,15 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
 
     public override void Write(BinaryWriter writer)
     {
+        var startPos = writer.BaseStream.Position;
+        // The framing prepends a 4-byte opcode, so packet.Write begins at startPos (=4) while the client
+        // reads every ABSOLUTE field from the opcode at wire byte 0. Anchor modules/cargo to wire 0.
+        // (Sequential fields below — CBID, CoidCurrentOwner@0xD8 — flow naturally and are unaffected.)
+        var basePos = startPos - 4;
+
         base.Write(writer);
 
-        writer.Write(CoidCurrentOwner);
+        writer.Write(CoidCurrentOwner);   // client reads at 0xD8 (LinkVehicle owner)
         writer.Write(CoidSpawnOwner);
 
         for (var i = 0; i < 8; ++i)
@@ -96,109 +102,90 @@ public class CreateVehiclePacket : CreateSimpleObjectPacket
         writer.Write(IsActive);
         writer.Write(Trim);
 
-        writer.BaseStream.Position += 4;
-
-        // Ornament
-        writer.Write(GameOpcode.CreateSimpleObject);
-
         var filledPad = NestedFilledUsesPadding;
 
-        if (CreateOrnament != null)
-        {
-            CreateOrnament.Write(writer, filledPad);
-        }
-        else
-        {
-            WriteEmptyPacket(writer, false);
-        }
+        // Module sub-objects at binary-verified absolute offsets (Ghidra: FUN_00504480 / FUN_004fedc0
+        // and the per-module setter VOG_Log strings). Each module SLOT is [4-byte CreateXxx sub-opcode
+        // header][sub-packet body]; the client reads the module's CBID at slotOffset+4 and TFID at
+        // slotOffset+0x90. The header is what places CBID/TFID correctly — the absolute-offset rewrites
+        // dropped it, landing CBID/TFID 4 bytes early -> malformed module -> wheelless + transform AV.
+        //   0x158 ornament (SimpleObject)        0x230 raceitem (SimpleObject)
+        //   0x308 powerplant -> vehicle+0x268    0x458 wheelset -> vehicle+0x258
+        //   0x5B0 armor      -> vehicle+0x254    0x708 melee weapon
+        //   0x890/0xA18/0xBA0 weapons -> vehicle+0x260[] (stride 0x188)
 
-        // RaceItem
+        writer.BaseStream.Position = basePos + 0x158;
         writer.Write(GameOpcode.CreateSimpleObject);
+        if (CreateOrnament != null) CreateOrnament.Write(writer, filledPad);
+        else WriteEmptyPacket(writer, false);
 
-        if (CreateRaceItem != null)
-        {
-            CreateRaceItem.Write(writer, filledPad);
-        }
-        else
-        {
-            WriteEmptyPacket(writer, false);
-        }
+        writer.BaseStream.Position = basePos + 0x230;
+        writer.Write(GameOpcode.CreateSimpleObject);
+        if (CreateRaceItem != null) CreateRaceItem.Write(writer, filledPad);
+        else WriteEmptyPacket(writer, false);
 
-        // PowerPlant
+        writer.BaseStream.Position = basePos + 0x308;
         writer.Write(GameOpcode.CreatePowerPlant);
+        if (CreatePowerPlant != null) CreatePowerPlant.Write(writer, filledPad);
+        else CreatePowerPlantPacket.WriteEmptyPacket(writer, false);
 
-        if (CreatePowerPlant != null)
-        {
-            CreatePowerPlant.Write(writer, filledPad);
-        }
-        else
-        {
-            CreatePowerPlantPacket.WriteEmptyPacket(writer, false);
-        }
-
-        // WheelSet
+        writer.BaseStream.Position = basePos + 0x458;
         writer.Write(GameOpcode.CreateWheelSet);
-
         CreateWheelSet.Write(writer, filledPad);
 
-        // Armor
+        writer.BaseStream.Position = basePos + 0x5B0;
         writer.Write(GameOpcode.CreateArmor);
+        if (CreateArmor != null) CreateArmor.Write(writer, filledPad);
+        else CreateArmorPacket.WriteEmptyPacket(writer, false);
 
-        if (CreateArmor != null)
-        {
-            CreateArmor.Write(writer, filledPad);
-        }
-        else
-        {
-            CreateArmorPacket.WriteEmptyPacket(writer, false);
-        }
-
-        // MeleeWeapon
+        writer.BaseStream.Position = basePos + 0x708;
         writer.Write(GameOpcode.CreateWeapon);
+        if (CreateWeaponMelee != null) CreateWeaponMelee.Write(writer, filledPad);
+        else CreateWeaponPacket.WriteEmptyPacket(writer, false);
 
-        if (CreateWeaponMelee != null)
-        {
-            CreateWeaponMelee.Write(writer, filledPad);
-        }
-        else
-        {
-            CreateWeaponPacket.WriteEmptyPacket(writer, false);
-        }
+        writer.BaseStream.Position = basePos + 0x890;
+        writer.Write(GameOpcode.CreateWeapon);
+        if (CreateWeapons[0] != null) CreateWeapons[0].Write(writer, filledPad);
+        else CreateWeaponPacket.WriteEmptyPacket(writer, false);
 
-        // Front, Turret and Rear weapons
-        for (var i = 0; i < 3; ++i)
-        {
-            writer.Write(GameOpcode.CreateWeapon);
+        writer.BaseStream.Position = basePos + 0xA18;
+        writer.Write(GameOpcode.CreateWeapon);
+        if (CreateWeapons[1] != null) CreateWeapons[1].Write(writer, filledPad);
+        else CreateWeaponPacket.WriteEmptyPacket(writer, false);
 
-            if (CreateWeapons[i] != null)
-            {
-                CreateWeapons[i].Write(writer, filledPad);
-            }
-            else
-            {
-                CreateWeaponPacket.WriteEmptyPacket(writer, false);
-            }
-        }
+        writer.BaseStream.Position = basePos + 0xBA0;
+        writer.Write(GameOpcode.CreateWeapon);
+        if (CreateWeapons[2] != null) CreateWeapons[2].Write(writer, filledPad);
+        else CreateWeaponPacket.WriteEmptyPacket(writer, false);
 
+        // Trailing fields. Base CreateVehicle size = 0xD78 (3448), confirmed by the cargo-inventory
+        // offset the Extended packet appends at.
+        writer.BaseStream.Position = basePos + 3360;
         writer.Write(CurrentPathId);
         writer.Write(ExtraPathId);
         writer.Write(PatrolDistance);
         writer.Write(PathReversing);
         writer.Write(PathIsRoad);
 
-        writer.BaseStream.Position += 2;
-
+        writer.BaseStream.Position = basePos + 3378;
         writer.Write(TemplateId);
 
-        writer.BaseStream.Position += 4;
-
+        writer.BaseStream.Position = basePos + 3386;
         writer.Write(MurdererCoid);
 
         for (var i = 0; i < 3; ++i)
             writer.Write(CreateWeapons[i]?.CBID ?? -1);
 
+        // Vehicle custom name. The client reads it at wire 0xD54 (basePos+3412), but the fields written
+        // above only reach 0xD4E — i.e. the client expects 6 more bytes between MurdererCoid and the name
+        // (likely 3 weapon entries of CBID+2 = 18 bytes vs the 12 bare CBIDs written here). Writing the name
+        // at its natural position put it 6 bytes early, so the client rendered name[6:] (Phoenix -> "*x*",
+        // Commando_Car -> "*do_Car*"). Anchor the name explicitly at the client's offset. (v206)
+        writer.BaseStream.Position = basePos + 3412;
         writer.WriteUtf8StringOn(Name, 33);
 
-        writer.BaseStream.Position += 3;
+        // basePos is wire byte 0, so the base body ends at wire 0xD78 (3448) — exactly where
+        // CreateVehicleExtended appends NumInventorySlots (the client reads it at param_1[0x35e]=0xD78).
+        writer.BaseStream.Position = basePos + 3448;
     }
 }

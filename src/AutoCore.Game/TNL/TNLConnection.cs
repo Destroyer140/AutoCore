@@ -36,12 +36,35 @@ public partial class TNLConnection : GhostConnection
     internal bool IsSectorStage3Complete => _sectorStage3Complete;
 
     /// <summary>
+    /// Entry-transfer deferral: a map-transfer reaction firing during initial world entry (before the
+    /// client settles) sends a MapInfo that tears down the just-created avatar → client AV (mutant
+    /// staging map 698 -> 694 via reaction 4765). We hold such a transfer until the client's first
+    /// movement (proof it finished loading the current map), then run it as a normal map change.
+    /// </summary>
+    private bool _hasMovedSinceEntry;
+    internal bool HasMovedSinceEntry => _hasMovedSinceEntry;
+    internal void ResetEntryMovementGate() { _hasMovedSinceEntry = false; DeferredEntryTransferMapId = null; }
+    internal int? DeferredEntryTransferMapId;
+
+    /// <summary>
     /// Defer vehicle ghost scope/replication until client physics body (vehicle+0x3c) can finish init.
     /// Ghidra: FUN_0053dee0 AV when vehicle+0x3c is NULL during per-frame transform sync.
     /// </summary>
     private const int VehiclePhysicsGuardMs = 4000;
     private long _vehicleGhostScopeAfterMs;
     private bool _vehicleGhostScoped;
+
+    /// <summary>Tracks LMB drag source so drop can tell cargo grid coords from paperdoll widget coords.</summary>
+    private long _cursorItemCoid = -1;
+    private bool _cursorGrabbedFromEquipSlot;
+
+    /// <summary>The item currently "on the cursor" during an LMB drag. A CARGO item grabbed onto the cursor is
+    /// REMOVED from the grid and parked here (off-grid), so the server matches the client — which removes a
+    /// grabbed item from its inventory; an EQUIPPED item grabbed onto the cursor stays in its slot but is also
+    /// tracked here. Drop/grab resolution checks this BEFORE Cargo/slots (an off-grid held item is otherwise
+    /// unfindable). Null when nothing is held. This off-grid model is what makes cargo swap consistent (H-1):
+    /// the displaced occupant becomes the new held item. See feedback-follow-verified-spec-directives memory.</summary>
+    private SimpleObject _heldItem;
 
     internal bool ShouldSuppressVehicleGhostMovement() =>
         _sectorStage3Complete && !_vehicleGhostScoped;
@@ -64,11 +87,21 @@ public partial class TNLConnection : GhostConnection
         if (vehicleGhost == null)
             return;
 
+        // v160 (KEEP): scope the player's own vehicle ghost to their own connection so server ghost
+        // updates reach the owning client. Disabled long ago to avoid a DUPLICATE client-side car, but
+        // that duplication was since fixed by the vehicle-create work -- re-enabling is safe (live-
+        // verified: no dupe) AND fixes real bugs: own-car STAT meters (heat/power/shield on module
+        // equip/unequip) now update, and the intermittent "Lost connection" warnings are gone. Does NOT
+        // fix boost (own-car POSITION is client-authoritative + car is a client-side FIXED Havok body).
+        // Needs broader validation (other maps / multiplayer).
+        //
+        // 2026-07-07: a diagnostic that DISABLED this call proved it is NOT the boost-pad culprit (boost
+        // stayed dead with it off) AND that it is load-bearing: disabling it spiked ping to 600-5000ms and
+        // re-exposed self-targeting self-damage. Keep it enabled.
         ObjectLocalScopeAlways(vehicleGhost);
         _vehicleGhostScoped = true;
         Logger.WriteLog(LogType.Debug,
-            "Stage3: vehicle ghost scoped after {0}ms physics guard",
-            VehiclePhysicsGuardMs);
+            "Stage3: vehicle ghost scope bypassed to prevent duplication");
     }
 
     /// <summary>Optional label for NetworkBurstLogger (e.g. mission-sync, journal).</summary>
@@ -96,7 +129,7 @@ public partial class TNLConnection : GhostConnection
     public TNLConnection()
     {
         SetFixedRateParameters(50, 50, 40000, 40000);
-        SetPingTimeouts(7000, 6);
+        SetPingTimeouts(700000, 6); // 100x timeout window for debugging (700 seconds)
     }
 
     ~TNLConnection()
@@ -231,6 +264,8 @@ public partial class TNLConnection : GhostConnection
         {
             case GameOpcode.CreatureMoved:
             case GameOpcode.VehicleMoved:
+            case GameOpcode.AutoPatrol: // per-tick patrol notify; floods the log during driving
+            case GameOpcode.ItemPickup: // client auto-polls pickup ~10Hz for any nearby ground drop
                 break;
 
             default:
@@ -368,6 +403,30 @@ public partial class TNLConnection : GhostConnection
                     HandleItemPickupPacket(reader);
                     break;
 
+                case GameOpcode.InventoryGrab:
+                    HandleInventoryGrabPacket(reader);
+                    break;
+
+                case GameOpcode.InventoryDrop:
+                    HandleInventoryDropPacket(reader);
+                    break;
+
+                case GameOpcode.InventoryEquip:
+                    HandleInventoryEquipPacket(reader);
+                    break;
+
+                case GameOpcode.InventoryUnequip:
+                    HandleInventoryUnequipPacket(reader);
+                    break;
+
+                case GameOpcode.InventoryUseItem:
+                    HandleInventoryUseItemPacket(reader);
+                    break;
+
+                case GameOpcode.InventorySort:
+                    HandleInventorySortPacket(reader);
+                    break;
+
                 case GameOpcode.UseObject:
                     HandleUseObjectPacket(reader);
                     break;
@@ -376,12 +435,27 @@ public partial class TNLConnection : GhostConnection
                     HandleStuntCompletePacket(reader);
                     break;
 
+                case GameOpcode.AutoPatrol:
+                    NpcInteractHandler.HandleAutoPatrol(this);
+                    break;
+
                 case GameOpcode.Firing:
-                    Logger.WriteLog(LogType.Error, "Unhandled Opcode: {0}", gameOpcode);
+                    // Local-only client firing notify; server-authoritative combat is driven by
+                    // VehicleMoved (Firing bits + Target) -> Vehicle.ProcessCombatInternal. No-op.
+                    break;
+
+                case GameOpcode.RequestCastSkill:
+                    // 0x2030: client weapon/skill fire notify (target TFID + dir). Basic-weapon
+                    // damage already flows via VehicleMoved; skill casts not yet implemented.
+                    Logger.WriteLog(LogType.Network, "RequestCastSkill (0x2030) received (handled via VehicleMoved combat path).");
                     break;
 
                 case GameOpcode.Damage:
-                    Logger.WriteLog(LogType.Error, "Unhandled Opcode: {0}", gameOpcode);
+                    // 0x2023 is server->client only; never expected inbound.
+                    break;
+
+                case GameOpcode.RequestObject:
+                    HandleRequestObjectPacket(reader);
                     break;
 
                 default:
@@ -642,6 +716,7 @@ public partial class TNLConnection : GhostConnection
         TrySendPendingMissionFinish();
         TrySendPendingTurnInDialog();
         TrySendPendingFollowUpDialog();
+        NpcInteractHandler.TryTickChanneling(this);
 
         if (Ghosting && CurrentCharacter != null && CurrentCharacter.CurrentVehicle != null && CurrentCharacter.CurrentVehicle.Map != null)
         {

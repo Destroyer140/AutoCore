@@ -58,7 +58,7 @@ public class GhostCreature : GhostObject
 
             stream.WriteFlag(false); // DoesntCountAsSummon
             stream.WriteBits(8, new byte[] { creature.Level }); // Level
-            stream.WriteFlag(false); // IsElite
+            stream.WriteFlag(creature.IsElite); // IsElite
 
             PackSkills(stream, creature);
         }

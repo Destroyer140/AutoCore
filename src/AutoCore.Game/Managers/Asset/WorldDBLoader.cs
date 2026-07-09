@@ -12,6 +12,7 @@ public class WorldDBLoader
     public IDictionary<int, ContinentObject> ContinentObjects { get; set; }
     public IDictionary<byte, ExperienceLevel> ExperienceLevels { get; set; }
     public IDictionary<int, LootTable> LootTables { get; set; }
+    public IDictionary<int, List<LootWeightEntry>> LootWeights { get; set; }
 
     public bool Load()
     {
@@ -72,6 +73,12 @@ public class WorldDBLoader
                     {
                         LootTables = WadXmlWorldDataLoader.LoadLootTables(wadXmlPath);
                         Logger.WriteLog(LogType.Initialize, $"WorldDBLoader: Loaded {LootTables.Count} LootTables from wad.xml");
+                    }
+
+                    if (LootWeights == null || LootWeights.Count == 0)
+                    {
+                        LootWeights = WadXmlWorldDataLoader.LoadLootWeights(wadXmlPath);
+                        Logger.WriteLog(LogType.Initialize, $"WorldDBLoader: Loaded {LootWeights.Count} LootWeight entries from wad.xml");
                     }
                 }
             }

@@ -99,6 +99,20 @@ public class CreateSimpleObjectPacket : BasePacket
         writer.WriteTFID(ObjectId);
         writer.Write(WillEquip);
         writer.Write(IsItemLink);
+        // REVERTED 2026-07-07 (v227), out of live-debug budget for tonight. v226 (this reorder +
+        // Vehicle.cs sending CoidCurrentOwner=-1) DID achieve the intended Insert() fix -- confirmed
+        // live via breakpoint at 0x005c920f, the Insert call site, which fired -- but the vehicle still
+        // never appeared ("no car" on login). Traced further: CVOGVehicle::InitializePhysics
+        // (0x00501420) never gets called at all this time (confirmed via a 20s+ timeout on a live
+        // breakpoint there, then confirmed the process was just idling normally afterward, not
+        // crashed/hung). Ruled out CreateFromPacketParts (0x00504480, fully decompiled) as the caller --
+        // it's pure module/weapon/armor/wheelset setup, no InitializePhysics reference anywhere.
+        // InitializePhysics is virtual (vtable-only reference, no static caller found via xref), so its
+        // real caller is still unknown. Reverted to the known-good field order pending a fresh session
+        // with real live-debug budget to find that caller and why CoidCurrentOwner=-1 (or something else
+        // this byte-order change touches) stops it from being reached. See
+        // boost-pad-pdb-breakthrough.md for the full trace -- this is real, narrowed-down progress, not
+        // back to square one.
         writer.Write(IsInInventory);
         writer.Write(SkillLevel1);
         writer.Write(SkillLevel2);

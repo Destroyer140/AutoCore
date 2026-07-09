@@ -12,10 +12,17 @@ public class Creature : SimpleObject
 {
     public int EnhancementId { get; private set; } = -1;
 
+    /// <summary>Creature-enhancement (tCreatureEnhancement) results applied at spawn — see <see cref="ApplyEnhancement"/>.</summary>
+    public bool IsElite { get; private set; }
+    public byte TreasureRolls { get; private set; }
+    public short AttributeCombatBonus { get; private set; }
+    public short AttributePerceptionBonus { get; private set; }
+
     public Vector3 Velocity { get; private set; }
     public Vector3 AngularVelocity { get; private set; }
     public Vector3 TargetPosition { get; private set; }
     public long SpawnOwner { get; set; }
+    public int SpawnSlot { get; set; } = -1;
     public byte Level { get; set; } = 1;
 
     public Creature()
@@ -41,6 +48,30 @@ public class Creature : SimpleObject
         const int hpPerLevel = 8; // HP increase per level above level 1
         var scaledHP = baseHP + (levelDiff * hpPerLevel);
         HP = MaxHP = Math.Max(1, scaledHP);
+    }
+
+    /// <summary>
+    /// Apply a selected creature enhancement (a tCreatureEnhancement tier row) to this creature — the
+    /// AutoCore port of CVOGCreatureGenerator::ApplyEnhancement @0x568250. Sets the enhanced level
+    /// (elite = base-100+adjust, normal = base+adjust), scales HP by rlHPPercentage on top of the base
+    /// level-scaling, and records the attribute / treasure / elite mods for combat, loot and the ghost wire.
+    /// </summary>
+    public void ApplyEnhancement(EntityTemplates.CreatureEnhancement enhancement, int baseLevel)
+    {
+        IsElite = enhancement.IsElite; // sinLevelAdjust > 99
+        var lvl = IsElite
+            ? baseLevel - 100 + enhancement.LevelAdjust
+            : baseLevel + enhancement.LevelAdjust;
+        Level = (byte)Math.Max(1, Math.Min(255, lvl));
+
+        // Base level-scaling first (uses the just-set enhanced Level), then the enhancement HP multiplier.
+        ScaleHealthForLevel((byte)baseLevel);
+        MaxHP = HP = Math.Max(1, (int)Math.Round(MaxHP * (double)enhancement.HPPercentage));
+
+        AttributeCombatBonus = enhancement.CombatAdjust;
+        AttributePerceptionBonus = enhancement.PerceptionAdjust;
+        TreasureRolls = enhancement.TreasureRolls;
+        EnhancementId = enhancement.Id;
     }
 
     public override void WriteToPacket(CreateSimpleObjectPacket packet)
@@ -75,6 +106,10 @@ public class Creature : SimpleObject
             var murdererObj = ObjectManager.Instance.GetObject(Murderer);
             killerCharacter = murdererObj?.GetSuperCharacter(false);
         }
+
+        // Notify the owning spawn point so it drops this corpse and schedules a RespawnTime-driven refill.
+        if (map != null && SpawnOwner > 0 && map.GetObjectByCoid(SpawnOwner) is SpawnPoint spawnPoint)
+            spawnPoint.OnCreatureDied(this);
 
         // Generate loot for this creature
         if (map != null)

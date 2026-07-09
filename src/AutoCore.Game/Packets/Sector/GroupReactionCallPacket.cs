@@ -46,12 +46,22 @@ public class GroupReactionCallPacket : BasePacket
             }
             else if (packet.Type == LogicStateChangeType.Reaction)
             {
-                // MCP @ 0x006374f0: u19 coid, u64 activator (coid u32 + global u32), then two flags.
-                // CVOGReaction_Lookup activator @ flat+0x18 uses both uints (FUN_004bb950), not a lone WriteFlag(Global).
+                // Client wire format (VERIFIED live 2026-07-07 via PackedPackets::unpackReactions @0x6374f0
+                // + the Fetch wrapper FUN_004bb950): each entry is u19 reaction-coid, then the activator as an
+                // INT64 coid (both u32s form one 64-bit coid at flat+0x18), then a GLOBAL flag byte (flat+0x20,
+                // the hash table selector), then the SingleClientOnly flag. It is NOT "coid u32 + global u32".
+                //
+                // ROOT CAUSE of the dead boost pad: the old code wrote Global as the 2nd u32, which the client
+                // reads as the coid's HIGH dword -> the search key became {coid, 1} and never matched the stored
+                // {coid, 0}; and the real table-selector flag was hard-coded false -> the client searched the
+                // LOCAL hash. Both only break GLOBAL objects, i.e. the player's own vehicle (the sole global
+                // activator) -- every local-object reaction worked by luck (high dword 0 + local table). Live
+                // proof: coid 170 was physically present in the global hash as a CVOGVehicle, yet Fetch returned
+                // null because the wrapper searched for {170,1} in the local table.
                 stream.WriteInt((uint)packet.ReactionCoid, 19);
-                stream.WriteInt((uint)(packet.Activator.Coid & 0xFFFFFFFF), 32);
-                stream.WriteInt(packet.Activator.Global ? 1u : 0u, 32);
-                stream.WriteFlag(false);
+                stream.WriteInt((uint)(packet.Activator.Coid & 0xFFFFFFFF), 32);   // activator coid, low 32
+                stream.WriteInt((uint)((ulong)packet.Activator.Coid >> 32), 32);   // activator coid, high 32 (0 for real coids)
+                stream.WriteFlag(packet.Activator.Global);                         // activator global -> hash-table selector
                 stream.WriteFlag(packet.SingleClientOnly);
             }
             else

@@ -70,9 +70,12 @@ public partial class TNLConnection
     private bool _tutorialGateFiredInZone;
     private bool _tutorialGateOpened;
     private long _lastGateProximityLogMs;
+    private bool _gateDiagDumpDone;
 
-    private bool ShouldSuppressCollisionTriggers() =>
-        CurrentCharacter?.Map?.ContinentId == 707;
+    // Collision triggers are now driven by the generic trigger/condition/variable system on all maps
+    // (incl. the tutorial 707). Previously suppressed on 707 because conditions were stubbed; that is
+    // fixed, so the real gates/patrol triggers fire natively.
+    private bool ShouldSuppressCollisionTriggers() => false;
 
     private void ResetMissionSessionState()
     {
@@ -236,6 +239,14 @@ public partial class TNLConnection
         if (!IsSectorStage3Complete)
             return;
 
+        // Bespoke tutorial-gate path (proximity open + one-time GateDiag dump) is superseded by the
+        // generic trigger/condition/variable system; disabled to stop the per-tick "Gate: waiting"
+        // log spam (which was triggering disconnect alerts). Full removal pending the cleanup pass.
+        return;
+
+#pragma warning disable CS0162 // unreachable: retired bespoke gate path, kept for reference
+        DumpMap707GateDiagnostics(character);
+
         var has3032 = character.CurrentQuests.Any(q => q.MissionId == TutorialFollowUpMissionId);
         if (!has3032)
         {
@@ -318,6 +329,185 @@ public partial class TNLConnection
 
         TryFireTutorialGateProximityTrigger(character, logProximityFailure: true);
     }
+
+    /// <summary>
+    /// One-time diagnostic: dump every trigger + gate-relevant reaction AutoCore parses for continent
+    /// 707. Lets us verify the REAL gate trigger/reaction/object coids against the GhidraMCP-confirmed
+    /// 0x206C contract (client looks up the reaction coid in its map object hash, calls vtbl+0x2C0).
+    /// The prior gate constants (17916 / 17914,17915,17913 / wall coids) were derived pre-GhidraMCP off
+    /// a 1M-line decompile and are suspect — this dump replaces guesses with parsed ground truth.
+    /// </summary>
+    private void DumpMap707GateDiagnostics(Character character)
+    {
+        if (_gateDiagDumpDone)
+            return;
+
+        var map = character.Map;
+        if (map == null || map.ContinentId != 707)
+            return;
+
+        _gateDiagDumpDone = true;
+
+        var reactionCount = map.Objects.Values.Count(o => o is Reaction);
+        MissionSyncLogger.Log(
+            "GateDiag: === map 707 dump START === triggers={0} objects={1} reactions={2} build={3}",
+            map.Triggers.Count,
+            map.Objects.Count,
+            reactionCount,
+            MissionSyncBuildTag);
+
+        // All triggers (the gate trigger is among these); follow each to its reaction effects.
+        foreach (var kvp in map.Triggers)
+        {
+            var trigger = kvp.Value;
+            var tpl = trigger.Template;
+            var conds = string.Join(";", tpl.Conditions.Select(c => $"{c.LeftId}{ConditionOp(c.Type)}{c.RightId}"));
+            MissionSyncLogger.Log(
+                "GateDiag: TRIGGER coid={0} name='{1}' pos=({2:F1},{3:F1},{4:F1}) scale={5:F1} target={6} doCond={7} allCond={8} reactions=[{9}] conds=[{10}]",
+                kvp.Key.Coid,
+                tpl.Name,
+                trigger.Position.X,
+                trigger.Position.Y,
+                trigger.Position.Z,
+                trigger.Scale,
+                tpl.TargetType,
+                tpl.DoConditionals,
+                tpl.AllConditionsNeeded,
+                string.Join(",", tpl.Reactions),
+                conds);
+
+            foreach (var rcoid in tpl.Reactions)
+                DumpReactionDiag(map, rcoid, "  TRIG->");
+        }
+
+        // Gate-relevant reactions anywhere (catches mission/give-driven gate opens, not only trigger ones).
+        foreach (var kvp in map.Objects)
+        {
+            if (kvp.Value is not Reaction reaction)
+                continue;
+
+            var rt = reaction.Template.ReactionType;
+            if (rt is ReactionType.Delete or ReactionType.UnlockContObj or ReactionType.RelockContObj
+                or ReactionType.Activate or ReactionType.Deactivate or ReactionType.Enable
+                or ReactionType.Disable or ReactionType.Create)
+            {
+                DumpReactionDiag(map, kvp.Key.Coid, "GATEACTION");
+            }
+        }
+
+        // Where are the doors we delete (17914/17915 targets)? Compare to the player-rammed gate
+        // position (~Z 235) to confirm we're deleting the real gate vs the wrong objects.
+        MissionSyncLogger.Log("GateDiag: --- deleted door coids (17914/17915 targets) ---");
+        foreach (var coid in new long[] { 17337L, 17324L, 17325L, 17336L })
+        {
+            if (map.MapData.Templates.TryGetValue(coid, out var t) && t is GraphicsObjectTemplate g)
+                MissionSyncLogger.Log("GateDiag:   door coid={0} loc=({1:F1},{2:F1},{3:F1}) type={4}",
+                    coid, g.Location.X, g.Location.Y, g.Location.Z, t.GetType().Name);
+            else
+                MissionSyncLogger.Log("GateDiag:   door coid={0} not a graphics template (present={1})",
+                    coid, map.MapData.Templates.ContainsKey(coid));
+        }
+
+        // Objects around the player-reported probe points (from /coords on this map).
+        LogObjectsNearPoint(map, 235.8f, 8.8f, 235.6f, 25f, "RAMMED-GATE");
+        LogObjectsNearPoint(map, 226.9f, 8.8f, 219.9f, 12f, "ROGERS");
+        LogObjectsNearPoint(map, 327.5f, 8.7f, 181.6f, 12f, "NPC2");
+
+        // Logic variables (conditions compare var[LeftId] OP var[RightId]; both are these ids).
+        MissionSyncLogger.Log("GateDiag: --- logic variables (count={0}) ---", map.MapData.Variables.Count);
+        foreach (var kvp in map.MapData.Variables.OrderBy(v => v.Key))
+        {
+            var v = kvp.Value;
+            MissionSyncLogger.Log("GateDiag:   var id={0} name='{1}' type={2} value={3} init={4}",
+                v.Id, v.Name, v.Type, v.Value, v.InitialValue);
+        }
+
+        MissionSyncLogger.Log("GateDiag: === map 707 dump END ===");
+    }
+
+    private void LogObjectsNearPoint(SectorMap map, float x, float y, float z, float radius, string label)
+    {
+        MissionSyncLogger.Log("GateDiag: --- objects within {0:F0}u of {1} ({2:F1},{3:F1},{4:F1}) ---",
+            radius, label, x, y, z);
+
+        var n = 0;
+        foreach (var kvp in map.MapData.Templates)
+        {
+            if (kvp.Value is not GraphicsObjectTemplate g)
+                continue;
+            var dx = g.Location.X - x;
+            var dy = g.Location.Y - y;
+            var dz = g.Location.Z - z;
+            var d = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (d <= radius)
+            {
+                MissionSyncLogger.Log("GateDiag:   tmpl coid={0} dist={1:F1} loc=({2:F1},{3:F1},{4:F1}) type={5}",
+                    kvp.Key, d, g.Location.X, g.Location.Y, g.Location.Z, g.GetType().Name);
+                if (++n >= 30)
+                {
+                    MissionSyncLogger.Log("GateDiag:   (template list truncated)");
+                    break;
+                }
+            }
+        }
+
+        n = 0;
+        foreach (var kvp in map.Objects)
+        {
+            var o = kvp.Value;
+            var p = o.Position;
+            var dx = p.X - x;
+            var dy = p.Y - y;
+            var dz = p.Z - z;
+            var d = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (d <= radius)
+            {
+                MissionSyncLogger.Log("GateDiag:   obj coid={0} dist={1:F1} pos=({2:F1},{3:F1},{4:F1}) type={5}",
+                    kvp.Key.Coid, d, p.X, p.Y, p.Z, o.GetType().Name);
+                if (++n >= 30)
+                {
+                    MissionSyncLogger.Log("GateDiag:   (object list truncated)");
+                    break;
+                }
+            }
+        }
+    }
+
+    private void DumpReactionDiag(SectorMap map, long reactionCoid, string prefix)
+    {
+        if (!map.Objects.TryGetValue(new TFID(reactionCoid, false), out var obj) || obj is not Reaction reaction)
+        {
+            MissionSyncLogger.Log("GateDiag: {0} reaction coid={1} NOT FOUND in map.Objects", prefix, reactionCoid);
+            return;
+        }
+
+        var tpl = reaction.Template;
+        MissionSyncLogger.Log(
+            "GateDiag: {0} reaction coid={1} name='{2}' type={3} actOnActivator={4} objIdCheck={5} gv1={6} gv2={7:F1} gv3={8} objects=[{9}] children=[{10}] missions=[{11}]",
+            prefix,
+            reactionCoid,
+            tpl.Name,
+            tpl.ReactionType,
+            tpl.ActOnActivator,
+            tpl.ObjectiveIDCheck,
+            tpl.GenericVar1,
+            tpl.GenericVar2,
+            tpl.GenericVar3,
+            string.Join(",", tpl.Objects),
+            string.Join(",", tpl.Reactions),
+            string.Join(",", tpl.Missions));
+    }
+
+    private static string ConditionOp(ConditionalType type) => type switch
+    {
+        ConditionalType.LessThan => "<",
+        ConditionalType.GreaterThan => ">",
+        ConditionalType.LessThanOrEqualTo => "<=",
+        ConditionalType.GreaterThanOrEqualTo => ">=",
+        ConditionalType.EqualTo => "==",
+        ConditionalType.NotEqualTo => "!=",
+        _ => "?",
+    };
 
     /// <summary>
     /// Map 707 coordinate probe: stunt next to the visible gate and compare server vehicle pos,
@@ -471,6 +661,12 @@ public partial class TNLConnection
 
     private void SendTutorialGateOpenReactions(Character character, Vehicle vehicle, string reason)
     {
+        // DISABLED: superseded by the generic trigger/condition/variable system, which fires the REAL
+        // gate triggers (14097/14102) with their conditions. This bespoke path targeted the wrong gate
+        // (17916 tier-doors) and ran a now-harmful pre-v63 mission re-finish. Kept for reference only.
+        return;
+
+#pragma warning disable CS0162
         if (_tutorialGateOpened)
             return;
         _tutorialGateOpened = true;
@@ -1487,8 +1683,14 @@ public partial class TNLConnection
             character.CurrentQuests.Count,
             string.Join(",", loadReactions));
 
-        // Client PerPlayerLoad already ran SetActiveObjective — only char GiveMission fills +0x548 key=554.
-        SendTutorialGiveMissionCharOnly(character, reason);
+        // Authentic data-driven grant (supersedes the hardcoded 14137/554 replay + TrackTutorialMissionOnServer):
+        // fire the map's onstart per-player GiveMission reaction(s) through the normal reaction path with the
+        // CHARACTER as activator (the char TFID seeds the client's +0x508/+0x548 mission buckets — the proven
+        // grant path). HandleGiveMission grants+tracks server-side from the reaction's gv1 (554 on 707, the race
+        // starter on the Biomek/Mutant maps); TriggerReactionsInternal forwards the 0x206C GroupReactionCall with
+        // the correct activator TFID now that the boost-pad serialization fix landed. One mechanism, every race.
+        character.Map.FireOnLoadPlayerMissions(character);
+        character.TutorialGiveMissionDispatched = true;
         _tutorialReplayDone = true;
         MissionSyncLogger.Log(
             "MissionSync: tutorial grant sent activator={0} char-only GiveMission build={1}",

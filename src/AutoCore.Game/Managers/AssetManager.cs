@@ -1,9 +1,11 @@
 ﻿namespace AutoCore.Game.Managers;
 
 using System.Linq;
+using System.Text.RegularExpressions;
 using AutoCore.Database.World.Models;
 using AutoCore.Game.CloneBases;
 using AutoCore.Game.Constants;
+using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Managers.Asset;
 using AutoCore.Game.Map;
 using AutoCore.Utils;
@@ -179,8 +181,45 @@ public class AssetManager : Singleton<AssetManager>
             Logger.WriteLog(LogType.Initialize, $"Asset Manager loaded partial data ({successes.Count}/{successes.Count + failures.Count} components).");
         }
 
+        BuildCrumbleMeshIndex();
+
         return true;
     }
+    #endregion
+
+    #region Crumble mesh (physics.glm "has debris" signal)
+
+    // Base PhysicsName -> true if physics.glm contains numbered broken-piece companion meshes
+    // (e.g. "..._Stalagmite01_pt01.cache" / "..._bunker_part01.cache"). Verified 2026-07-05/06 RE:
+    // this is the client's actual crumble/debris capability, independent of Mass (some Mass==0 static-look
+    // structures - military bunker, human housing variants - genuinely have crumble pieces authored, while
+    // others - plain Housing, Warehouse, Factory - do not). See [[breakable-object-flags]].
+    private static readonly Regex CrumblePieceRegex = new(@"^(?<baseName>.+?)_(?:pt|part)\d+\.(?:cache|tk)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private HashSet<string> _crumbleCapablePhysicsNames;
+
+    private void BuildCrumbleMeshIndex()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var fileName in GLMLoader.GetAllFileNames())
+        {
+            var match = CrumblePieceRegex.Match(fileName);
+            if (match.Success)
+                set.Add(match.Groups["baseName"].Value);
+        }
+
+        _crumbleCapablePhysicsNames = set;
+        Logger.WriteLog(LogType.Initialize, $"AssetManager: Indexed {set.Count} crumble-capable physics names from GLM archives");
+    }
+
+    /// <summary>True if this clonebase PhysicsName has authored broken-piece debris meshes in physics.glm.</summary>
+    public bool HasCrumbleMesh(string physicsName)
+    {
+        if (string.IsNullOrEmpty(physicsName) || _crumbleCapablePhysicsNames == null)
+            return false;
+
+        return _crumbleCapablePhysicsNames.Contains(physicsName);
+    }
+
     #endregion
 
     #region WAD
@@ -271,6 +310,11 @@ public class AssetManager : Singleton<AssetManager>
     {
         return WADLoader.CloneBases;
     }
+
+    public IReadOnlyDictionary<int, Structures.Skill> GetAllSkills()
+    {
+        return WADLoader.Skills;
+    }
     #endregion
 
     #region GLM
@@ -320,6 +364,43 @@ public class AssetManager : Singleton<AssetManager>
         {
             // Ignore errors - this is just for diagnostics
         }
+        return null;
+    }
+
+    // --- Creature enhancements (tCreatureEnhancement) --------------------------------------------------
+    // Lazy-loaded once from wad.xml and cached; multimap keyed by sinLevelAdjust (the tier a spawn's SIGNED
+    // LevelOffset selects). See WadXmlWorldDataLoader.LoadCreatureEnhancements + SpawnPoint.SpawnCreature.
+    private IDictionary<int, List<CreatureEnhancement>> _creatureEnhancements;
+
+    private IDictionary<int, List<CreatureEnhancement>> CreatureEnhancements
+    {
+        get
+        {
+            if (_creatureEnhancements == null)
+            {
+                try
+                {
+                    var wadXmlPath = Path.Combine(GamePath, "wad.xml");
+                    _creatureEnhancements = File.Exists(wadXmlPath)
+                        ? WadXmlWorldDataLoader.LoadCreatureEnhancements(wadXmlPath)
+                        : new Dictionary<int, List<CreatureEnhancement>>();
+                }
+                catch
+                {
+                    _creatureEnhancements = new Dictionary<int, List<CreatureEnhancement>>();
+                }
+            }
+            return _creatureEnhancements;
+        }
+    }
+
+    /// <summary>Pick a random creature enhancement for the given SIGNED tier (the sinLevelAdjust key a spawn's
+    /// LevelOffset selects), or null if that tier has no authored enhancement. Mirrors SelectRandomEnhancement
+    /// @0x5685e0 — a uniform pick among the enhancements sharing that tier.</summary>
+    public CreatureEnhancement SelectRandomEnhancement(int tier, System.Random rng)
+    {
+        if (CreatureEnhancements.TryGetValue(tier, out var list) && list.Count > 0)
+            return list[rng.Next(list.Count)];
         return null;
     }
 
@@ -489,6 +570,18 @@ public class AssetManager : Singleton<AssetManager>
             return Enumerable.Empty<LootTable>();
 
         return WorldDBLoader.LootTables.Values;
+    }
+
+    /// <summary>
+    /// The authentic destruction drop table (wad.xml tLootWeights: CBIDDestroyed -> [CBIDLoot, weight]).
+    /// Returns an empty list if the destroyed CBID has no defined drops.
+    /// </summary>
+    public IReadOnlyList<LootWeightEntry> GetLootWeights(int cbidDestroyed)
+    {
+        if (WorldDBLoader.LootWeights != null && WorldDBLoader.LootWeights.TryGetValue(cbidDestroyed, out var result))
+            return result;
+
+        return Array.Empty<LootWeightEntry>();
     }
     #endregion
 }

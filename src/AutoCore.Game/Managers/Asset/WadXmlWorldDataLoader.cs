@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Xml.Linq;
 using AutoCore.Database.World.Models;
 using AutoCore.Game.Constants;
+using AutoCore.Game.EntityTemplates;
 using AutoCore.Utils;
 
 public static class WadXmlWorldDataLoader
@@ -46,6 +47,49 @@ public static class WadXmlWorldDataLoader
         }
 
         return dict;
+    }
+
+    /// <summary>
+    /// Load the tCreatureEnhancement tier table (wad.xml) as a multimap keyed by sinLevelAdjust — the tier
+    /// a spawn's SIGNED LevelOffset selects. RE'd from CVOGCreatureGenerator + the SCreatureEnhancement struct.
+    /// </summary>
+    public static IDictionary<int, List<CreatureEnhancement>> LoadCreatureEnhancements(string wadXmlPath)
+    {
+        var doc = XDocument.Load(wadXmlPath);
+        var section = doc.Descendants("tCreatureEnhancement").FirstOrDefault();
+
+        var byTier = new Dictionary<int, List<CreatureEnhancement>>();
+        if (section == null)
+            return byTier;
+
+        foreach (var row in section.Elements("row"))
+        {
+            var id = GetInt(row, "IDCreatureEnhancement", defaultValue: -1);
+            if (id < 0)
+                continue;
+
+            var enh = new CreatureEnhancement
+            {
+                Id = id,
+                HPPercentage = GetFloat(row, "rlHPPercentage", defaultValue: 1f),
+                SkillArmor = GetInt(row, "IDSkillArmor", defaultValue: -1),
+                CombatAdjust = (short)GetInt(row, "sinCombatAdjust", defaultValue: 0),
+                PerceptionAdjust = (short)GetInt(row, "sinPerceptionAdjust", defaultValue: 0),
+                AttackRankAdjust = (short)GetInt(row, "sinAttackRankAdjust", defaultValue: 0),
+                TreasureRolls = (byte)Math.Max(0, GetInt(row, "tinTreasureRolls", defaultValue: 0)),
+                LevelAdjust = (short)GetInt(row, "sinLevelAdjust", defaultValue: 0),
+                Name = GetString(row, "strName") ?? string.Empty,
+            };
+
+            if (!byTier.TryGetValue(enh.LevelAdjust, out var list))
+            {
+                list = new List<CreatureEnhancement>();
+                byTier[enh.LevelAdjust] = list;
+            }
+            list.Add(enh);
+        }
+
+        return byTier;
     }
 
     public static IDictionary<int, ContinentObject> LoadContinentObjects(string wadXmlPath)
@@ -235,6 +279,35 @@ public static class WadXmlWorldDataLoader
             };
 
             dict[id] = lootTable;
+        }
+
+        return dict;
+    }
+
+    public static IDictionary<int, List<LootWeightEntry>> LoadLootWeights(string wadXmlPath)
+    {
+        var doc = XDocument.Load(wadXmlPath);
+        var section = doc.Descendants("tLootWeights").FirstOrDefault();
+        if (section == null)
+            return new Dictionary<int, List<LootWeightEntry>>();
+
+        var dict = new Dictionary<int, List<LootWeightEntry>>();
+
+        foreach (var row in section.Elements("row"))
+        {
+            var cbidDestroyed = GetInt(row, "CBIDDestroyed", defaultValue: -1);
+            var cbidLoot = GetInt(row, "CBIDLoot", defaultValue: -1);
+            var weight = GetInt(row, "sinWeight", defaultValue: 0);
+            if (cbidDestroyed < 0 || cbidLoot < 0 || weight <= 0)
+                continue;
+
+            if (!dict.TryGetValue(cbidDestroyed, out var list))
+            {
+                list = new List<LootWeightEntry>();
+                dict[cbidDestroyed] = list;
+            }
+
+            list.Add(new LootWeightEntry { CBIDLoot = cbidLoot, Weight = weight });
         }
 
         return dict;

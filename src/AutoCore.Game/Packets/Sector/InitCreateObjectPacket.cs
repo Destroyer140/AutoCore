@@ -29,7 +29,9 @@ public class InitCreateObjectPacket : BasePacket
         writer.Write(RegisterExisting != 0 ? (byte)1 : (byte)0);
         writer.Write(ActivateMode);
         writer.BaseStream.Position += 2;
-        writer.Write(Coid);
-        writer.Write(GlobalPart);
+        // Client @0x00808830 reads *(__int64*)(pkt+8) — a full int64 coid, so +0x0C is the coid HIGH dword
+        // (must be 0), not a "global part". Write the coid as int64 to remove the latent low/high trap; all
+        // callers pass globalPart=0 today so this is byte-identical. (int64 low/high seam — see convoy audit.)
+        writer.Write((long)Coid);
     }
 }

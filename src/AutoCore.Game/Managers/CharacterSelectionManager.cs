@@ -1,6 +1,7 @@
 ﻿namespace AutoCore.Game.Managers;
 
 using System;
+using Microsoft.EntityFrameworkCore;
 using AutoCore.Database.Char;
 using AutoCore.Database.Char.Models;
 using AutoCore.Database.World.Models;
@@ -302,11 +303,72 @@ public class CharacterSelectionManager : Singleton<CharacterSelectionManager>
     {
         using var context = new CharContext();
 
-        var characterData = context.Characters.FirstOrDefault(c => c.AccountId == client.Account.Id && c.Coid == coid && c.Deleted == false);
-        if (characterData != null)
+        var characterData = context.Characters.AsNoTracking()
+            .FirstOrDefault(c => c.AccountId == client.Account.Id && c.Coid == coid && c.Deleted == false);
+        if (characterData == null)
+            return;
+
+        var removed = HardDeleteCharacter(context, coid);
+
+        AutoCore.Utils.Logger.WriteLog(AutoCore.Utils.LogType.Network,
+            $"DeleteCharacter: hard-deleted character {coid} ('{characterData.Name}') — removed {removed} row(s) (vehicle + social cascade via DB FK).");
+    }
+
+    /// <summary>
+    /// Hard-deletes a character by deleting every simple_object row it owns (the character's own row,
+    /// its vehicle, and all equipped module slots). The schema's ON DELETE CASCADE foreign keys then
+    /// remove the character, vehicle, and social rows automatically. We use raw SQL deliberately: the
+    /// [ForeignKey] attributes generate ON DELETE CASCADE in SQLite, so letting EF ALSO delete the
+    /// tracked character/vehicle/social entities causes a double-delete (DbUpdateConcurrencyException:
+    /// "0 rows affected"). character_exploration has no FK, so it's cleared explicitly. Returns rows
+    /// affected by the direct deletes.
+    /// </summary>
+    private static int HardDeleteCharacter(CharContext context, long charCoid)
+    {
+        // The character's own coid is also a simple_object row (Type=Character).
+        var coids = new List<long> { charCoid };
+
+        var vehicles = context.Vehicles.AsNoTracking().Where(v => v.CharacterCoid == charCoid).ToList();
+        foreach (var v in vehicles)
         {
-            characterData.Deleted = true;
-            context.SaveChanges();
+            coids.Add(v.Coid); // the vehicle's own simple_object
+            foreach (var m in new[] { v.Ornament, v.RaceItem, v.PowerPlant, v.Wheelset, v.Armor, v.MeleeWeapon, v.Front, v.Turret, v.Rear })
+                if (m != 0) coids.Add(m);
+        }
+
+        // coids are DB-sourced longs (no user input) -> safe to inline into the IN clause.
+        var csv = string.Join(",", coids.Distinct());
+        var n = context.Database.ExecuteSqlRaw($"DELETE FROM simple_object WHERE Coid IN ({csv})");
+        n += context.Database.ExecuteSqlRaw("DELETE FROM character_exploration WHERE CharacterCoid = {0}", charCoid);
+        return n;
+    }
+
+    /// <summary>
+    /// Startup maintenance: hard-purges every legacy soft-deleted character (Deleted=true rows left by
+    /// the old soft-delete) along with its vehicle/modules/social rows. Safe to run on every boot;
+    /// wrapped so a failure here can never block server start.
+    /// </summary>
+    public static int PurgeOrphans()
+    {
+        try
+        {
+            using var context = new CharContext();
+
+            var softDeleted = context.Characters.AsNoTracking().Where(c => c.Deleted).Select(c => c.Coid).ToList();
+            var purged = 0;
+            foreach (var coid in softDeleted)
+                purged += HardDeleteCharacter(context, coid);
+
+            if (softDeleted.Count > 0)
+                AutoCore.Utils.Logger.WriteLog(AutoCore.Utils.LogType.Network,
+                    $"PurgeOrphans: hard-deleted {softDeleted.Count} soft-deleted character(s) (+{purged} owned row(s); vehicle/social removed via DB cascade).");
+
+            return purged;
+        }
+        catch (Exception ex)
+        {
+            AutoCore.Utils.Logger.WriteLog(AutoCore.Utils.LogType.Error, $"PurgeOrphans failed (skipped, server continues): {ex}");
+            return 0;
         }
     }
 

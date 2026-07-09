@@ -170,57 +170,49 @@ public class LootManager : Singleton<LootManager>
     /// </summary>
     public List<int> GenerateLoot(Creature creature)
     {
+        if (creature.CloneBaseObject is not CloneBaseCreature creatureCloneBase)
+            return new List<int>();
+
+        var creatureSpecific = creatureCloneBase.CreatureSpecific;
+        return GenerateLootFromTable(creatureSpecific.LootTableId, creature.Level, creature.ObjectId.Coid);
+    }
+
+    /// <summary>
+    /// Rolls procedural loot from an arbitrary tLootTable id at a given character level. Shared by
+    /// creature-death loot (<see cref="GenerateLoot"/>) and the RollFromLootTable reaction (case 0x51,
+    /// used by boss-tier Vehicles which - unlike Creatures - have no CreatureSpecific.LootTableId of
+    /// their own, e.g. the "BiomekOperative_droploot" reaction, gv1=8="R1-R2 Vehicle Boss").
+    /// </summary>
+    public List<int> GenerateLootFromTable(int lootTableId, byte level, long sourceCoid)
+    {
         var lootItems = new List<int>();
 
         if (!_initialized)
         {
-            Logger.WriteLog(LogType.Error, "LootManager.GenerateLoot: LootManager not initialized!");
+            Logger.WriteLog(LogType.Error, "LootManager.GenerateLootFromTable: LootManager not initialized!");
             return lootItems;
         }
 
-        if (creature.CloneBaseObject is not CloneBaseCreature creatureCloneBase)
-        {
-            return lootItems;
-        }
-
-        var creatureSpecific = creatureCloneBase.CreatureSpecific;
-        var lootTableId = creatureSpecific.LootTableId;
-        var baseLootChance = creatureSpecific.BaseLootChance;
-        var creatureLevel = creature.Level;
-
-        // Get the loot table
         var lootTable = AssetManager.Instance.GetLootTable(lootTableId);
         if (lootTable == null)
         {
-            Logger.WriteLog(LogType.Debug, $"LootManager.GenerateLoot: No loot table {lootTableId} found for creature {creature.ObjectId.Coid}");
+            Logger.WriteLog(LogType.Debug, $"LootManager.GenerateLootFromTable: No loot table {lootTableId} found for source {sourceCoid}");
             return lootItems;
         }
 
-        // Check if anything drops at all (BaseLootChance from creature AND DropChance from table)
-        // BaseLootChance is 0-255, convert to 0-1 range
-        var creatureLootChance = baseLootChance / 255.0f;
-        var effectiveDropChance = lootTable.DropChance * creatureLootChance;
-
-        // if (_random.NextDouble() > effectiveDropChance)
-        // {
-        //     Logger.WriteLog(LogType.Debug, $"LootManager.GenerateLoot: Creature {creature.ObjectId.Coid} failed drop chance roll ({effectiveDropChance:P2})");
-        //     return lootItems;
-        // }
-
-        // Generate items based on LootRolls
         for (int roll = 0; roll < lootTable.LootRolls; roll++)
         {
-            var item = GenerateSingleItem(lootTable, creatureLevel);
+            var item = GenerateSingleItem(lootTable, level);
             if (item.HasValue)
             {
                 lootItems.Add(item.Value);
-                Logger.WriteLog(LogType.Debug, $"LootManager.GenerateLoot: Generated item CBID {item.Value} for creature {creature.ObjectId.Coid}");
+                Logger.WriteLog(LogType.Debug, $"LootManager.GenerateLootFromTable: Generated item CBID {item.Value} for source {sourceCoid}");
             }
         }
 
         if (lootItems.Count > 0)
         {
-            Logger.WriteLog(LogType.Debug, $"LootManager.GenerateLoot: Generated {lootItems.Count} items for creature {creature.ObjectId.Coid} from loot table {lootTableId} ({lootTable.Name})");
+            Logger.WriteLog(LogType.Debug, $"LootManager.GenerateLootFromTable: Generated {lootItems.Count} items for source {sourceCoid} from loot table {lootTableId} ({lootTable.Name})");
         }
 
         return lootItems;
@@ -338,25 +330,94 @@ public class LootManager : Singleton<LootManager>
     }
 
     /// <summary>
+    /// Rolls the authentic destruction loot for a destroyed world object using wad.xml's tLootWeights
+    /// (CBIDDestroyed -> weighted CBIDLoot list). Returns the dropped item CBID, or null if this
+    /// destroyed CBID has no defined drop-weight entries or the roll picks nothing.
+    /// </summary>
+    public int? RollDestructionLoot(int cbidDestroyed)
+    {
+        var entries = AssetManager.Instance.GetLootWeights(cbidDestroyed);
+        if (entries.Count == 0)
+            return null;
+
+        var totalWeight = entries.Sum(e => e.Weight);
+        if (totalWeight <= 0)
+            return null;
+
+        var roll = _random.Next(totalWeight);
+        var cumulative = 0;
+        foreach (var entry in entries)
+        {
+            cumulative += entry.Weight;
+            if (roll < cumulative)
+                return entry.CBIDLoot;
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Auto-loots an item directly to a player's inventory.
     /// Used for equipment types (armor, weapons, etc.) that the client doesn't allow ground pickup for.
     /// </summary>
-    public void AutoLootItem(int cbid, Character character)
+    public bool AutoLootItem(int cbid, Character character)
     {
-        if (character?.OwningConnection == null)
+        var conn = character?.OwningConnection;
+        if (conn == null)
         {
-            Logger.WriteLog(LogType.Error, $"LootManager.AutoLootItem: Cannot auto-loot item {cbid} - character or connection is null");
-            return;
+            Logger.WriteLog(LogType.Error, $"LootManager.AutoLootItem: Cannot deliver item {cbid} - character or connection is null");
+            return false;
         }
 
         var cloneBase = AssetManager.Instance.GetCloneBase(cbid);
         if (cloneBase == null)
         {
             Logger.WriteLog(LogType.Error, $"LootManager.AutoLootItem: CloneBase not found for CBID {cbid}");
-            return;
+            return false;
         }
 
-        // Create the appropriate create packet based on item type
+        var vehicle = character.CurrentVehicle;
+
+        // MERGE-ON-LOOT (H-5): the client auto-merges same-CBID stackables into ONE object with a quantity
+        // (DoItemPickup @0x945540 deletes the incoming coid and bumps the existing stack). If the server kept
+        // N separate objects, the extra cells become phantoms the client shows empty — and dropping a module
+        // onto one triggers a swap with a coid the client no longer has, DESTROYING the module. So mirror the
+        // client: if a same-CBID stack with room already exists in cargo, bump it (server Quantity +
+        // InventoryAddItem FlagA=1 -> client AddInventoryItemCount) instead of creating a separate object.
+        // Stackable per the client's GetIsStackable @0x513e70: bit 0x40 in the clonebase flags. Confirmed via
+        // STACKDIAG — the stackable gland has Flags=0x0041 (bit 0x40 set); the non-stackable launcher has
+        // Flags=0x0001 (no bit 0x40). Our parsed StackSize field reads 0 (it is NOT the client's max-stack
+        // @+0x4ba), so use the documented client default cap of 200 (normal-play stacks are far below any cap).
+        var cbo = cloneBase as CloneBaseObject;
+        var isStackable = cbo != null && (cbo.SimpleObjectSpecific.Flags & 0x40) != 0;
+        if (isStackable && vehicle?.Cargo != null)
+        {
+            // Cap at the item's real max, mirroring the client's CanAddQuantity @0x0040abf0: max = the ushort at
+            // clonebase-specific +0x4ba; if that field is 0 the client DEFAULTS to 200 (money/type-4 -> 999999).
+            // Our parsed StackSize is that field (0 for glands -> the 200 default, matching the client). Merge
+            // into a same-CBID stack that still has ROOM; when the stack is full, fall through to deliver a NEW
+            // object (flagA=0), which the client ALSO caps via CanAddQuantity on that path -> both start a new
+            // stack at the same max (authentic + consistent). v249 merged only via the no-max flagA=1 path,
+            // which grew one unbounded stack — consistent but wrong.
+            int stackMax = cbo.SimpleObjectSpecific.StackSize > 0 ? cbo.SimpleObjectSpecific.StackSize : 200;
+            var existing = vehicle.Cargo.Items.Keys.FirstOrDefault(it => it.CBID == cbid && it.Quantity < stackMax);
+            if (existing != null)
+            {
+                existing.Quantity += 1;
+                conn.SendGamePacket(new InventoryAddItemPacket
+                {
+                    ItemCoid = existing.ObjectId.Coid,
+                    Count = 1,
+                    FlagA = 1, // != 0 + coid already in cargo -> client merges via AddInventoryItemCount
+                    FlagB = 1,
+                }, skipOpcode: true);
+                Logger.WriteLog(LogType.Debug,
+                    $"LootManager.AutoLootItem: MERGED CBID {cbid} into stack COID {existing.ObjectId.Coid} (qty {existing.Quantity}/{stackMax})");
+                return true;
+            }
+        }
+
+        // Create the appropriate create packet based on item type (equipment carries module specifics).
         CreateSimpleObjectPacket createPacket = cloneBase.Type switch
         {
             CloneBaseObjectType.Armor => new CreateArmorPacket(),
@@ -366,37 +427,52 @@ public class LootManager : Singleton<LootManager>
             _ => new CreateSimpleObjectPacket()
         };
 
-        // Create a temporary item object to populate the packet
         var item = ClonedObjectBase.AllocateNewObjectFromCBID(cbid);
         if (item == null)
         {
             Logger.WriteLog(LogType.Error, $"LootManager.AutoLootItem: Unable to create item {cbid}");
-            return;
+            return false;
         }
 
-        // Set up the item with a local COID for the character's inventory
+        // GLOBAL coid: the 0x2047 add-item handler resolves the item in the client GLOBAL entity list
+        // (LookupByCoid hardcodes global=1), and CreateSimpleObject registers the item by its TFID. So the
+        // item MUST be created global=true for the subsequent 0x2047 to find it. (Pending live confirm — see
+        // the queued loot-pickup RE; the local/global hash is the trap that bit the unequip work v107-v110.)
         var map = character.Map;
-        long assignedCoid = -1;
-        if (map != null)
-        {
-            assignedCoid = map.LocalCoidCounter++;
-        }
-        item.SetCoid(assignedCoid, false);
+        long assignedCoid = map != null ? map.LocalCoidCounter++ : -1;
+        item.SetCoid(assignedCoid, true);
         item.LoadCloneBase(cbid);
 
-        // Write item data to packet
-        if (item is SimpleObject simpleObject)
+        if (item is not SimpleObject simpleObject)
         {
-            simpleObject.WriteToPacket(createPacket);
+            Logger.WriteLog(LogType.Error, $"LootManager.AutoLootItem: item {cbid} is not a SimpleObject ({item.GetType().Name}) - cannot deliver");
+            return false;
         }
 
-        // Mark as inventory item
+        // Register the item in the SERVER-side vehicle cargo BEFORE sending, so subsequent grab/equip/drop
+        // resolve it by COID (Vehicle.FindItemByCoid -> Cargo.FindByCoid). Without this the delivered item is
+        // a client-only ghost and every interaction fails "not found on vehicle" (the v199 "duds" bug).
+        // PlaceAuto mirrors the client's first-free auto-placement on 0x2047, keeping the two grids in sync.
+        if (vehicle?.Cargo == null || !vehicle.Cargo.PlaceAuto(simpleObject))
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.AutoLootItem: no cargo space (or no vehicle) for CBID {cbid} - not delivered");
+            return false;
+        }
+
+        simpleObject.WriteToPacket(createPacket);
         createPacket.IsInInventory = true;
         createPacket.IsBound = false;
         createPacket.IsIdentified = true;
 
+        // Delivery sequence (RE'd + QA'd @0x8151a0): CreateSimpleObject registers the entity; InventoryAddItem
+        // (0x2047, flagB MUST be !=0 or the client no-ops; flagA=0 => new placement) claims it into the cargo
+        // grid, where the client auto-places it (FindItemPlacement -> CVOGInventory_AddItem).
+        conn.SendGamePacket(createPacket);
+        conn.SendGamePacket(new InventoryAddItemPacket { ItemCoid = assignedCoid, Count = 1, FlagA = 0, FlagB = 1 }, skipOpcode: true);
+
         var itemName = cloneBase.CloneBaseSpecific.UniqueName;
-        Logger.WriteLog(LogType.Debug, $"LootManager.AutoLootItem: Auto-looted {itemName} (CBID {cbid}). Inventory system WIP");
+        Logger.WriteLog(LogType.Debug, $"LootManager.AutoLootItem: Delivered {itemName} (CBID {cbid}, COID {assignedCoid}) to {character.Name}'s cargo (Create+0x2047)");
+        return true;
     }
 
     /// <summary>
@@ -426,8 +502,15 @@ public class LootManager : Singleton<LootManager>
         item.Rotation = rotation;
         item.Faction = -1; // Loot items are neutral
         item.SetMap(map);
-        item.CreateGhost();
-        
+        // NO CreateGhost — this was THE nuke/AoE crash. SpawnLootItem already broadcasts a
+        // CreateSimpleObject for the loot (BroadcastPacketToMap, below). CreateGhost broadcasts a SECOND
+        // create for the SAME coid, so the client receives a DUPLICATE CreateObject for an object it just
+        // made -> AV in GhostObject::recreateForExisting @client 0x5b0eff (the map-707 "tunnel-explosion"
+        // crash). The identical trap is documented + avoided in Reaction.cs (v91's CreateGhost was that
+        // regression), and the working cargo path (AutoLootItem) also creates items via CreateSimpleObject
+        // with NO ghost. World loot is a static ground pickup (resolved by coid, no per-frame networking),
+        // so it needs no ghost. This — not coid collision or destroy volume — was the real duplicate.
+
         // Verify the item was added to the map
         var verifyItem = map.GetObjectByCoid(assignedCoid);
         if (verifyItem == null)

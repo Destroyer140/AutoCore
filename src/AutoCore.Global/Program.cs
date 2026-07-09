@@ -35,6 +35,9 @@ public class Program : ExitableProgram
         CharContext.EnsureCreated();
         WorldContext.EnsureCreated();
 
+        // Hard-purge legacy soft-deleted characters + any orphaned vehicle/simple_object rows on boot.
+        AutoCore.Game.Managers.CharacterSelectionManager.PurgeOrphans();
+
         Server.InitConsole();
         Server.Setup(config);
 

@@ -80,6 +80,13 @@ public abstract class ClonedObjectBase
     public bool IsCorpse { get; protected set; }
     //public bool IsActive { get; protected set; }
     public bool IsInvincible { get; protected set; }
+
+    /// <summary>
+    /// Server-side override for scripted MakeInvincible/MakeNotInvincible reactions (e.g. a mission
+    /// object that starts protected and becomes vulnerable once its objective goes active). Distinct
+    /// from the clonebase-flag-derived initial value set in <see cref="LoadCloneBase"/>.
+    /// </summary>
+    public void SetInvincible(bool invincible) => IsInvincible = invincible;
     //public bool IsChampion { get; protected set; }
     //public bool CanRespawn { get; protected set; }
     //public bool Enabled { get; protected set; }
@@ -221,6 +228,8 @@ public abstract class ClonedObjectBase
 
         IsCorpse = true;
         // TODO: DeathType?
+
+        TriggerManager.Instance.FireOnDeathTrigger(this);
     }
 
     public int GetIDFaction()

@@ -61,6 +61,124 @@ public class SectorMap
                 sp.Spawn();
             }
         }
+
+        ApplyOnLoadInvincibility();
+    }
+
+    /// <summary>
+    /// Apply the map's "onstart" invincibility SERVER-SIDE at load. RE 2026-07-07 (see
+    /// memory condenser-and-onload-triggers): the client fires map-load "onstart" triggers
+    /// (doOnActivate + no-collision, self-firing) whose MakeInvincible reactions protect the map's
+    /// initial-state objects — on map 707 that's trigger 16217 -> 7 MakeInvincible reactions covering
+    /// ~2,400 objects (walls, the Malfunctioning Condenser 9301, etc.). AutoCore's TriggerManager only
+    /// fires on collision / on-death / variable-change, so this initial invincibility was NEVER applied,
+    /// leaving those objects wrongly destroyable by cone fire (the boost-pad walls) and the condenser
+    /// exposed. We apply it authoritatively here: for each self-firing onstart trigger, set IsInvincible
+    /// on the Objects[] of its MakeInvincible/MakeNotInvincible reactions. Only these two reaction types
+    /// are applied server-side; the per-player onstart reactions (GiveMission 554, GiveItem, (Re)Lock)
+    /// are already handled by the tutorial replay path (TNLConnection.Missions / PrimeSectorObjectHash).
+    /// Runtime toggles still work: the Quick-Thinking collision trigger 16349 fires MakeNotInvincible on
+    /// the condenser to make it killable at the right step.
+    /// </summary>
+    private void ApplyOnLoadInvincibility()
+    {
+        var referenced = BuildReferencedTriggerSet();
+
+        var applied = 0;
+        foreach (var tmpl in MapData.Templates.Values)
+        {
+            if (tmpl is not TriggerTemplate trg) continue;
+            if (!IsSelfFiringOnLoadTrigger(trg, referenced)) continue;
+
+            foreach (var rc in trg.Reactions)
+            {
+                if (!MapData.Templates.TryGetValue(rc, out var rt) || rt is not ReactionTemplate reaction)
+                    continue;
+
+                bool invincible;
+                if (reaction.ReactionType == ReactionType.MakeInvincible) invincible = true;
+                else if (reaction.ReactionType == ReactionType.MakeNotInvincbile) invincible = false;
+                else continue; // only invincibility toggles are applied server-side here
+
+                foreach (var objCoid in reaction.Objects)
+                {
+                    var obj = GetObjectByCoid(objCoid);
+                    if (obj != null)
+                    {
+                        obj.SetInvincible(invincible);
+                        applied++;
+                    }
+                }
+            }
+        }
+
+        if (applied > 0)
+            Logger.WriteLog(LogType.Initialize,
+                "SectorMap {0}: applied on-load invincibility to {1} object(s) from onstart triggers", ContinentId, applied);
+    }
+
+    /// <summary>
+    /// Trigger COIDs that are REFERENCED — fired on-death via an object's TriggerEvents slot, or fired by an
+    /// Activate reaction — and therefore must NOT be treated as self-firing "onstart" (map-load) triggers.
+    /// This is what separates the real onstart setup trigger (map 707's 16217) from identically-shaped
+    /// triggers that fire later on a reference (e.g. the condenser FX-cleanup trigger 14128 via TriggerEvents[0]).
+    /// </summary>
+    private HashSet<long> BuildReferencedTriggerSet()
+    {
+        var referenced = new HashSet<long>();
+        foreach (var tmpl in MapData.Templates.Values)
+        {
+            if (tmpl.TriggerEvents != null)
+                foreach (var te in tmpl.TriggerEvents)
+                    if (te >= 0) referenced.Add(te);
+            if (tmpl is ReactionTemplate ar && ar.ReactionType == ReactionType.Activate)
+                foreach (var o in ar.Objects) referenced.Add(o);
+        }
+
+        return referenced;
+    }
+
+    /// <summary>
+    /// A self-firing "onstart" trigger: activate-fired (not collision), unconditional, and not referenced by
+    /// any on-death/Activate path. These are the map-load setup triggers that run once when the sector loads.
+    /// </summary>
+    private static bool IsSelfFiringOnLoadTrigger(TriggerTemplate trg, HashSet<long> referenced)
+        => trg.DoOnActivate && !trg.DoCollision && trg.Conditions.Count == 0 && !referenced.Contains(trg.COID);
+
+    /// <summary>
+    /// Fire the map's designated PlayerOnLoad trigger for one entering player — the AUTHENTIC map-load grant
+    /// mechanism (RE 2026-07-07, memory condenser-and-onload-triggers). The client's CVOGSectorMap::AddCharacter
+    /// calls DoPlayerOnLoadTrigger @0x4cdcc0, which fetches the SINGLE trigger whose COID the .fam header stores
+    /// in the sector-map PlayerOnLoad slot (+0xe7e4) — AutoCore parses this as MapData.PerPlayerLoadTrigger — and
+    /// fires it. It is NOT a flag rule: the map explicitly NAMES its on-load trigger, so a bypass trigger that
+    /// merely shares the onstart flag profile (biomek 18655, a maptransfer that would teleport the player out of
+    /// the tutorial) can never fire at load. Verified against the three tutorial maps:
+    ///   707 (Human)  -> 16217 -> GiveMission 554  "New Day Dawning"
+    ///   698 (Mutant) -> 4689  -> Activate 4690 -> GiveMission 2967 "The Warrior's Path"  (Activate cascade)
+    ///   708 (Biomek) -> -1 (none; the biomek intro 2966 is a drive-to-Dunlap COLLISION trigger, by design)
+    /// The whole trigger is fired (not just its GiveMission) because the mutant grant sits behind the Activate
+    /// cascade. Routed through the normal reaction path: HandleGiveMission grants+tracks from gv1,
+    /// HandleActivateCascade walks the mutant chain, and TriggerReactionsInternal forwards the 0x206C to the
+    /// client (correct activator TFID now that the boost-pad serialization fix landed). Conditions are honored.
+    /// </summary>
+    public void FireOnLoadPlayerMissions(ClonedObjectBase activator)
+    {
+        if (activator == null)
+            return;
+
+        var trigCoid = MapData.PerPlayerLoadTrigger;
+        if (trigCoid < 0)   // no designated PlayerOnLoad trigger (e.g. biomek 708 — intro is collision-driven)
+            return;
+
+        if (!MapData.Templates.TryGetValue(trigCoid, out var tmpl) || tmpl is not TriggerTemplate trg
+            || trg.Reactions.Count == 0)
+            return;
+
+        Logger.WriteLog(LogType.Debug,
+            "SectorMap {0}: firing PlayerOnLoad trigger {1} ({2} reaction(s)) for activator {3}",
+            ContinentId, trigCoid, trg.Reactions.Count, activator.ObjectId.Coid);
+
+        TriggerReactions(activator, trg.Reactions);
     }
 
     public ClonedObjectBase GetLocalObject(long coid)
@@ -199,9 +317,26 @@ public class SectorMap
         });
     }
 
+    // Cascade cycle guard: some map reaction networks are cyclic (e.g. map 694 8278->8279->8280->8278
+    // via Activate->trigger->Activate). Each HandleActivateCascade -> TriggerReactions re-entry restarts
+    // TriggerReactionsInternal at depth 0, so the depth cap never trips -> infinite recursion -> server
+    // stack-overflow crash. Track reactions already fired in the CURRENT cascade and skip re-firing them;
+    // the visited set is cleared only when the outermost cascade unwinds (re-entry counter hits 0).
+    private readonly HashSet<long> _cascadeVisited = new();
+    private int _cascadeReentry;
+
     public void TriggerReactions(ClonedObjectBase activator, List<long> reactions)
     {
-        TriggerReactionsInternal(activator, reactions, 0);
+        _cascadeReentry++;
+        try
+        {
+            TriggerReactionsInternal(activator, reactions, 0);
+        }
+        finally
+        {
+            if (--_cascadeReentry == 0)
+                _cascadeVisited.Clear();
+        }
     }
 
     /// <summary>
@@ -527,6 +662,14 @@ public class SectorMap
             }
 
             //Logger.WriteLog(LogType.Debug, $"Processing reaction {reactionCoid} ({reaction.Template.ReactionType}), depth={depth}");
+
+            // Cycle guard: if this reaction already fired in the current cascade, skip it — re-firing
+            // means a loop (Activate->trigger->Activate) that would recurse until the server crashes.
+            if (!_cascadeVisited.Add(reactionCoid))
+            {
+                Logger.WriteLog(LogType.Debug, $"Reaction {reactionCoid} already fired this cascade — skipping (cycle guard)");
+                continue;
+            }
 
             if (reaction.TriggerIfPossible(activator))
             {

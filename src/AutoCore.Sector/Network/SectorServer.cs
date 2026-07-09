@@ -53,6 +53,8 @@ public partial class SectorServer : BaseServer, ILoopable
     public void MainLoop(long delta)
     {
         Timer.Update(delta);
+        TriggerManager.Instance.Update(delta);
+        SpawnManager.Instance.Update(delta);
 
         if (Interface == null)
             return;

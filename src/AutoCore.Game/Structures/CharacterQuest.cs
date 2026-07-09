@@ -74,12 +74,26 @@ public class CharacterQuest
         if (mission == null)
             return;
 
+        // Missions can have far more than the 8-slot wire format (e.g. mission 3032 has 19 sequential
+        // objectives). Size the runtime progress arrays to fit every objective sequence so that
+        // indexing by ActiveObjectiveSequence is always safe; Write() still serializes only the first
+        // MaxObjectives slots for the client wire format (72 bytes).
+        var maxSeq = 0;
         foreach (var objective in mission.Objectives.Values)
-        {
-            if (objective.Sequence >= MaxObjectives)
-                continue;
+            if (objective.Sequence > maxSeq)
+                maxSeq = objective.Sequence;
 
-            ObjectiveMax[objective.Sequence] = objective.CompleteCount > 0 ? objective.CompleteCount : 1;
+        var capacity = Math.Max(MaxObjectives, maxSeq + 1);
+        if (ObjectiveProgress.Length < capacity)
+        {
+            ObjectiveProgress = new int[capacity];
+            ObjectiveMax = new int[capacity];
         }
+
+        for (var i = 0; i < ObjectiveMax.Length; i++)
+            ObjectiveMax[i] = 1;
+
+        foreach (var objective in mission.Objectives.Values)
+            ObjectiveMax[objective.Sequence] = objective.CompleteCount > 0 ? objective.CompleteCount : 1;
     }
 }
