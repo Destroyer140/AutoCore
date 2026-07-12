@@ -85,16 +85,19 @@ public static class DamageCalculator
     /// </summary>
     public static Result Compute(
         Character attackerChar, int attackerLevel, ClonedObjectBase target,
-        WeaponSpecific weapon, Random rng, bool isSprayTarget, float dist)
+        WeaponSpecific weapon, Random rng, bool isSprayTarget, float dist,
+        BattleModeEffect battleMode = default)
     {
         var atk = ReadAttacker(attackerChar, attackerLevel);
         var vic = ReadVictim(target);
 
         // 1) HIT / MISS. Inanimate targets (buildings, props, mission objects) are ALWAYS hit — the client
         //    short-circuits to 1.0 "Victim inanimate (AutoHit)"; only Creatures/Vehicles roll to-hit.
+        //    Battle-mode accuracy (Frenzy -5%, Sharpshooter +33%) folds into the to-hit AFTER the anti-farm
+        //    level gate so it can't push past the 0.05/0.95 pins.
         if (target is Creature || target is Vehicle)
         {
-            var hitChance = ComputeHitChance(atk, vic, weapon);
+            var hitChance = ComputeHitChance(atk, vic, weapon, battleMode.HitChanceAdd);
             if (rng.NextDouble() > hitChance)
                 return new Result(0, false, true);
         }
@@ -106,6 +109,9 @@ public static class DamageCalculator
         var resist = ReadResistances(target);
         int primary = PrimaryDamageType(max);
         int levelBonus = (int)MathF.Round(weapon.DamageBonusPerLevel * attackerLevel); // perLevelDmg * level
+        // Battle-mode flat physical bonus (Sniper's dmgadd_equip_physical = +(1 + 0.1*level) to physical
+        // min & max). Lands on channel 0 (physical) regardless of the weapon's own type, matching the skill.
+        int physFlat = (int)MathF.Round(battleMode.PhysFlatAdd);
 
         // Per-class scalar (see ClassDamageBalance): the client scales each raw channel by the attacker's
         // class factor BEFORE the level bonus and mitigation. 1.0 for non-character attackers (NPC creatures
@@ -124,6 +130,7 @@ public static class DamageCalculator
             {
                 int lo = (int)MathF.Round(min[t] * classMul);
                 int hi = (int)MathF.Round(max[t] * classMul);
+                if (t == 0 && physFlat > 0) { lo += physFlat; hi += physFlat; } // battle-mode flat physical (Sniper)
                 if (t == primary) { lo += levelBonus; hi += levelBonus; }
                 if (hi < lo) (lo, hi) = (hi, lo);
                 int roll = hi > lo ? rng.Next(lo, hi + 1) : lo;
@@ -149,7 +156,7 @@ public static class DamageCalculator
             int lo = (int)MathF.Round(weapon.DmgMinMin * classMul);
             int hi = (int)MathF.Round(weapon.DmgMaxMax * classMul);
             if (hi < lo) (lo, hi) = (hi, lo);
-            baseTotal = (hi > lo ? rng.Next(lo, hi + 1) : Math.Max(1, lo)) + levelBonus;
+            baseTotal = (hi > lo ? rng.Next(lo, hi + 1) : Math.Max(1, lo)) + levelBonus + physFlat;
         }
 
         // 3) SPRAY DISTANCE FALLOFF (secondary cone targets only).
@@ -159,9 +166,10 @@ public static class DamageCalculator
             // takes up to a 1.05x bonus (the old Math.Clamp(...,0,1) capped it at 1.0). (1.6 fix)
             dmg *= Math.Max(0f, SprayFalloffBase - dist / weapon.RangeMax);
 
-        // 4) CRIT: roll against crit chance; on a crit scale by (level*0.01 + 1.2).
+        // 4) CRIT: roll against crit chance; on a crit scale by (level*0.01 + 1.2). Sniper battle-mode adds
+        //    +33% crit chance (its criticals_vs_vehicles/creatures elements).
         bool isCrit = false;
-        if (rng.NextDouble() <= ComputeCritChance(atk, vic))
+        if (rng.NextDouble() <= ComputeCritChance(atk, vic) + battleMode.CritChanceAdd)
         {
             isCrit = true;
             dmg *= attackerLevel * CritMultPerLevel + CritMultBase;
@@ -173,20 +181,47 @@ public static class DamageCalculator
         return new Result(Math.Max(1, final), isCrit, false);
     }
 
+    /// <summary>
+    /// Fixed-amount, single-channel damage routed through the SAME per-type armor/resistance mitigation as
+    /// weapon fire, with NO hit-roll (deterministic — for the /sd self-damage test command). Lets us verify
+    /// resistances / resist buffs / defense modules against a known input. <paramref name="attackerTheory"/>
+    /// shaves the victim's effective resistance ("Enemy Resistance Reduction") exactly as Compute does — pass
+    /// 0 to see raw resistance. Returns post-mitigation damage (>= 0). The shield/power-pool stages are
+    /// applied later by the caller once those pools exist (client order: armor/resist -> shield -> power -> HP).
+    /// </summary>
+    public static int ComputeFixed(ClonedObjectBase target, int amount, int damageType, Random rng, int attackerTheory = 0)
+    {
+        if (amount <= 0) return 0;
+        if (damageType < 0 || damageType > 5) return amount;
+
+        var resist = ReadResistances(target);
+        int roll = amount;
+        if (resist != null && damageType < resist.Length && resist[damageType] > 0)
+        {
+            float pen = Math.Min(TheoryPenetrationMax, attackerTheory * TheoryPenetrationPerPoint);
+            float effResist = resist[damageType] * (1f - pen);
+            int cap = (int)MathF.Ceiling(effResist * ArmorMitigationScale);
+            if (cap > 0) roll -= rng.Next(1, cap + 1);
+        }
+        return Math.Max(0, roll);
+    }
+
     // -------------------------------------------------------------------------------------------------
 
-    private static float ComputeHitChance(in Combatant atk, in Combatant vic, in WeaponSpecific weapon)
+    private static float ComputeHitChance(in Combatant atk, in Combatant vic, in WeaponSpecific weapon, float modeHitAdd)
     {
-        // Anti-farm level gate — SOLID (CalculateHitChance: |atkLvl - vicLvl| > 9 pins the outcome).
+        // Anti-farm level gate — SOLID (CalculateHitChance: |atkLvl - vicLvl| > 9 pins the outcome). The
+        // battle-mode accuracy add is applied AFTER this gate (below), so it never breaks the pins.
         int delta = atk.Level - vic.Level;
         if (delta > HitLevelDeltaGate) return HitChanceMax;
         if (delta < -HitLevelDeltaGate) return HitChanceMin;
 
         // Attacker Combat + weapon offense (+ per-level) vs victim defense. Attributes are now LIVE inputs
         // (they were inert before) — the authentic model reads attacker GetAttribCombat vs victim defense.
+        // modeHitAdd = battle-mode accuracy (Frenzy -0.05, Sharpshooter +0.33).
         float attackRating = atk.Combat + weapon.OffenseBonus + weapon.HitBonusPerLevel * atk.Level;
         float defenseRating = vic.DefenseBonus + vic.Perception;
-        float chance = HitChanceBase + (attackRating - defenseRating) * HitChancePerRating;
+        float chance = HitChanceBase + (attackRating - defenseRating) * HitChancePerRating + modeHitAdd;
         if (weapon.AccucaryModifier > 0f) chance *= weapon.AccucaryModifier;
         return Math.Clamp(chance, HitChanceMin, HitChanceMax);
     }

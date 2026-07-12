@@ -26,10 +26,13 @@ public class Vehicle : SimpleObject
     #region Properties
     #region Database Vehicle Data
     private VehicleData DBData { get; set; }
-    public string Name => DBData.Name;
-    public uint PrimaryColor => DBData.PrimaryColor;
-    public uint SecondaryColor => DBData.SecondaryColor;
-    public byte Trim => DBData.Trim;
+    // Null-safe: a spawned non-DB vehicle (e.g. an AI/template car with no character record) has DBData == null.
+    // These are read unconditionally by GhostVehicle.PackUpdate's initial-update block, so an unguarded deref NREs
+    // on the first scope tick and crashes the server. Defaults are behavior-neutral for DB-backed vehicles.
+    public string Name => DBData?.Name ?? string.Empty;
+    public uint PrimaryColor => DBData?.PrimaryColor ?? 0u;
+    public uint SecondaryColor => DBData?.SecondaryColor ?? 0u;
+    public byte Trim => DBData?.Trim ?? (byte)0;
     #endregion
 
     public Armor Armor { get; private set; }
@@ -43,7 +46,32 @@ public class Vehicle : SimpleObject
     public Weapon WeaponFront { get; private set; }
     public Weapon WeaponTurret { get; private set; }
     public Weapon WeaponRear { get; private set; }
+
+    /// <summary>tVehicleTemplate index for a template-spawned AI vehicle — the client's vehicle+0x14c identity and
+    /// the TargetIsTemplateVehicle kill-credit key (e.g. 580 = Gunny's Final-Exam car). -1 for normal player/DB
+    /// vehicles. Set only by <see cref="InitializeFromTemplate"/>.</summary>
+    public int TemplateId { get; private set; } = -1;
     public WheelSet WheelSet { get; private set; }
+
+    // --- Live combat pools (v271): server-authoritative CURRENT values. Shield soaks damage before HP;
+    // heat builds on weapon fire and locks firing at max (overheat); power is a skill reservoir (drained
+    // later by the Commando last-stand). The client derives MAX heat/power itself from the equipped
+    // powerplant, so only CURRENT is wired for those; shield wires current + max. Regen mirrors the client's
+    // single 3000 ms heartbeat (raw per-beat deltas). See memory vehicle-pools-damage-pipeline.
+    private const long PoolRegenPeriodMs = 3000; // player faction heartbeat cadence
+    public int Shield { get; private set; }
+    public int MaxShield { get; private set; }
+    public int Heat { get; private set; }
+    public int MaxHeat { get; private set; }
+    public int Power { get; private set; }
+    public int MaxPower { get; private set; }
+    private long _poolRegenAccumMs;
+    private int _shieldEmptyDelayBeats;
+    private int _shieldRegenPerBeat;   // from the equipped shield generator's RaceShieldRegenerate
+    private bool _poolsInitialized;     // fill pools once; later equips clamp (not refill) unless the source was just added
+    private int _fireStreakBeats;       // heat firing-streak counter (client veh+0x154); heat builds from sustained fire
+    // Per-CLASS level coefficient for max power (client CalculateMaximumMana table DAT_009cd0c8; BH class3=0.75).
+    private static readonly float[] PowerLevelCoeff = { 0.6f, 1.0f, 1.0f, 0.75f };
 
     /// <summary>Server-side cargo grid (inventory/equip system Step 1). Sized from the chassis InventorySlots.</summary>
     public CargoGrid Cargo { get; private set; }
@@ -522,6 +550,171 @@ public class Vehicle : SimpleObject
 
         var maxHp = (int)System.Math.Ceiling(armorHpBonus + fVar6 + chassisBonus);
         HP = MaxHP = System.Math.Max(1, maxHp);
+        ComputeAndSetMaxPools();
+    }
+
+    /// <summary>
+    /// Compute the max shield/heat/power pools and (re)fill them, mirroring the client. Max heat/power are
+    /// derived CLIENT-side from the equipped powerplant (CalculateMaximumHeat / PowerMaximum), so the server
+    /// keeps its own copies only to gate overheat + cap regen — it wires only CURRENT heat/power (shield
+    /// wires current + max). Called from ComputeAndSetMaxHitPoints (spawn/load/equip).
+    /// </summary>
+    public void ComputeAndSetMaxPools()
+    {
+        var prevMaxPower = MaxPower;
+        var prevMaxShield = MaxShield;
+
+        var pp = (PowerPlant?.CloneBaseObject as CloneBasePowerPlant)?.PowerPlantSpecific;
+        var driver = Owner?.GetAsCharacter();
+        var charSpec = (driver?.CloneBaseObject as CloneBaseCharacter)?.CharacterSpecific;
+        int level = driver?.GetLevel() ?? 1;
+        int theory = driver?.Stats?.AttributeTheory ?? 0;
+        int tech = driver?.Stats?.AttributeTech ?? 0;
+        int cls = System.Math.Clamp((int)(charSpec?.Class ?? 0), 0, PowerLevelCoeff.Length - 1);
+
+        // Max heat = ceil(level + Tech*0.5 + powerplant HeatMaximum) — client CalculateMaximumHeat @0x4f7360
+        // (level coeff + class mult are all 1.0). Default 10 if no plant.
+        MaxHeat = pp != null && pp.HeatMaximum > 0
+            ? (int)System.Math.Ceiling(level + tech * 0.5f + pp.HeatMaximum)
+            : 10;
+        // Max power = ceil(level*classCoeff + Theory*2 + powerplant PowerMaximum) — client CalculateMaximumMana
+        // @0x4f74c0 (Theory coeff hard 2.0; level coeff = per-class table). 0 when no powerplant.
+        MaxPower = pp != null && pp.PowerMaximum > 0
+            ? (int)System.Math.Ceiling(level * PowerLevelCoeff[cls] + theory * 2 + pp.PowerMaximum)
+            : 0;
+
+        // Shield capacity comes ONLY from the equipped SHIELD GENERATOR (client single-source veh+0x270, set
+        // solely by SetRaceItem which validates item subtype==6). It is NEVER summed, and NEVER derived from the
+        // vehicle chassis or armor: their nonzero RaceShieldFactor (10 / 5) are inert tSimpleObject base-table
+        // defaults with RaceShieldRegenerate==0. (RE 2026-07-10, exhaustive 1.72M-instruction sweep: the ONLY
+        // client reader of RaceShieldFactor is the item tooltip; there is no client-side shield-max calc, so the
+        // "shield stuck at 10" on a generator-less vehicle was US streaming the chassis's inert 10 as the max.)
+        // A real generator is the one with RaceShieldRegenerate > 0 (Hestia = "Shielding 25 (+2)" -> factor 25,
+        // regen 2). No generator equipped -> MaxShield stays 0. Take the best generator (highest factor).
+        MaxShield = 0;
+        _shieldRegenPerBeat = 0;
+        foreach (var soN in EnumerateShieldSources())
+        {
+            if (soN is not { } so || so.RaceShieldRegenerate <= 0 || so.RaceShieldFactor <= MaxShield) continue;
+            MaxShield = so.RaceShieldFactor;
+            _shieldRegenPerBeat = so.RaceShieldRegenerate;
+        }
+
+        if (!_poolsInitialized)
+        {
+            // First time the maxes are known -> fill.
+            Shield = MaxShield;
+            Power = MaxPower;
+            Heat = 0;
+            _poolsInitialized = true;
+        }
+        else
+        {
+            // Refill a pool only if its source was JUST (re)equipped (max went 0 -> positive) — e.g. re-equipping
+            // the powerplant or shield generator; otherwise clamp to the new max (don't top off on every equip,
+            // which was the "unequip anything refills power" bug).
+            Power = prevMaxPower == 0 && MaxPower > 0 ? MaxPower : System.Math.Clamp(Power, 0, MaxPower);
+            Shield = prevMaxShield == 0 && MaxShield > 0 ? MaxShield : System.Math.Clamp(Shield, 0, MaxShield);
+            Heat = System.Math.Clamp(Heat, 0, MaxHeat * 2);
+        }
+
+        Ghost?.SetMaskBits(GhostVehicle.HeatMask | GhostVehicle.ShieldMask | GhostVehicle.ShieldMaxMask | GhostVehicle.PowerMask);
+    }
+
+    /// <summary>The equipped SHIELD GENERATOR is the only shield source (client single-source veh+0x270 set by
+    /// SetRaceItem). It lives in the Hazard/RaceItem slot; the vehicle chassis and armor are NOT shield sources
+    /// (their RaceShieldFactor 10/5 are inert base-table defaults, regen 0, filtered by the regen>0 gate in
+    /// ComputeAndSetMaxPools). RE 2026-07-10.</summary>
+    private System.Collections.Generic.IEnumerable<AutoCore.Game.CloneBases.Specifics.SimpleObjectSpecific?> EnumerateShieldSources()
+    {
+        yield return Hazard?.CloneBaseObject?.SimpleObjectSpecific;
+        yield return RaceItem?.CloneBaseObject?.SimpleObjectSpecific;
+    }
+
+    /// <summary>Debug/test setters (used by /setpool) — clamp + flag the ghost so the client bar updates.</summary>
+    public void SetShield(int v) { Shield = System.Math.Clamp(v, 0, MaxShield); if (Shield == 0) _shieldEmptyDelayBeats = 2; Ghost?.SetMaskBits(GhostVehicle.ShieldMask); }
+    public void SetPower(int v) { Power = System.Math.Clamp(v, 0, MaxPower); Ghost?.SetMaskBits(GhostVehicle.PowerMask); }
+    public void SetHeat(int v) { Heat = System.Math.Clamp(v, 0, MaxHeat * 2); Ghost?.SetMaskBits(GhostVehicle.HeatMask); }
+
+    /// <summary>
+    /// Vehicle damage application: SHIELD soaks first (client order armor/resist -> shield -> [power
+    /// last-stand] -> HP), then the remainder hits HP. Returns the FULL hit magnitude (shield-absorbed +
+    /// HP-lost) so callers report the whole hit number; the shield/HP split shows in the bars via the ghost
+    /// masks. (The Commando power2hp last-stand will slot in between shield and HP once modes track a ratio.)
+    /// </summary>
+    public override int TakeDamage(int damage)
+    {
+        if (damage <= 0 || IsInvincible || IsCorpse)
+            return 0;
+
+        var total = damage;
+
+        if (Shield > 0)
+        {
+            var absorbed = System.Math.Min(Shield, damage);
+            Shield -= absorbed;
+            damage -= absorbed;
+            if (Shield == 0) _shieldEmptyDelayBeats = 2; // client: 2-beat delay before shield regen resumes
+            Ghost?.SetMaskBits(GhostVehicle.ShieldMask);
+        }
+
+        if (damage > 0)
+            base.TakeDamage(damage); // subtracts HP + flags the Health mask
+
+        return total;
+    }
+
+    /// <summary>
+    /// Per-tick pool regen, called from the sector main loop. The client regens all pools on ONE heartbeat
+    /// every 3000 ms with RAW per-beat amounts (not dt-scaled), so we accumulate delta and apply exactly one
+    /// step per 3000 ms: power += PowerRegenRate (cap max); heat -= CoolRate (floor 0); shield +=
+    /// RaceShieldRegenerate (cap max, with a 2-beat delay after the shield empties).
+    /// </summary>
+    public void UpdatePools(long deltaMs)
+    {
+        if (IsCorpse) return;
+        _poolRegenAccumMs += deltaMs;
+        if (_poolRegenAccumMs < PoolRegenPeriodMs) return;
+        _poolRegenAccumMs -= PoolRegenPeriodMs;
+
+        var pp = (PowerPlant?.CloneBaseObject as CloneBasePowerPlant)?.PowerPlantSpecific;
+        ulong dirty = 0;
+
+        if (MaxPower > 0 && Power < MaxPower)
+        {
+            var regen = System.Math.Max(1, (int)(pp?.PowerRegenRate ?? 1));
+            var np = System.Math.Min(MaxPower, Power + regen);
+            if (np != Power) { Power = np; dirty |= GhostVehicle.PowerMask; }
+        }
+
+        // HEAT: firing-STREAK model (client OnHeartBeat @0x5fbea0). Heat is NOT added per shot — WeaponSpecific.Heat
+        // is vestigial/unused. It builds from SUSTAINED fire: a streak counter ramps +1 per firing beat / -1 idle;
+        // per-beat heat delta = (firing ? max(0, streak-2) : 0) - CoolRate. So brief taps net-cool, only sustained
+        // fire climbs. Clamp [0, 2*MaxHeat]; on overheat reset the streak toward the cool rate (anti-runaway).
+        {
+            var firing = Firing != 0;
+            _fireStreakBeats = firing ? _fireStreakBeats + 1 : System.Math.Max(0, _fireStreakBeats - 1);
+            var cool = System.Math.Max(1, (int)(pp?.CoolRate ?? 0));
+            var buildup = firing ? System.Math.Max(0, _fireStreakBeats - 2) : 0;
+            var nh = System.Math.Clamp(Heat + buildup - cool, 0, System.Math.Max(1, MaxHeat) * 2);
+            if (nh != Heat) { Heat = nh; dirty |= GhostVehicle.HeatMask; }
+            if (MaxHeat > 0 && Heat >= MaxHeat) _fireStreakBeats = (int)System.Math.Round(cool * 0.7f);
+        }
+
+        if (MaxShield > 0 && Shield < MaxShield)
+        {
+            if (_shieldEmptyDelayBeats > 0)
+            {
+                _shieldEmptyDelayBeats--;
+            }
+            else if (_shieldRegenPerBeat > 0)
+            {
+                var ns = System.Math.Min(MaxShield, Shield + _shieldRegenPerBeat);
+                if (ns != Shield) { Shield = ns; dirty |= GhostVehicle.ShieldMask; }
+            }
+        }
+
+        if (dirty != 0) Ghost?.SetMaskBits(dirty);
     }
 
     public override void CreateGhost()
@@ -531,6 +724,83 @@ public class Vehicle : SimpleObject
 
         Ghost = new GhostVehicle();
         Ghost.SetParent(this);
+    }
+
+    /// <summary>
+    /// Build this vehicle from a tVehicleTemplate row — the server mirror of the client's
+    /// CVOGVehicle::InitializeFromTemplate @0x503780. Loads the chassis clonebase, its default wheelset, and the
+    /// turret/front/melee weapons + armor from their CBIDs; sets the template's real HP (the bare chassis
+    /// clonebase HP is ~1) + the given faction; and stamps <see cref="TemplateId"/> (the client vehicle+0x14c
+    /// identity + the TargetIsTemplateVehicle kill-credit key). Module setters stay private to Vehicle. The
+    /// caller assigns COIDs (vehicle + modules) and adds it to the map. Used by SpawnPoint template slots
+    /// (e.g. #580 = Gunny's Final-Exam car). See data/re_reports/template_vehicle_580_car_spawn_design.md.
+    /// </summary>
+    internal void InitializeFromTemplate(EntityTemplates.VehicleTemplate template, int faction, ref long coidCounter)
+    {
+        LoadCloneBase(template.ChassisCbid);
+        SetupCBFields();
+
+        TemplateId = template.Id;
+        Faction = faction;
+
+        if (template.BaseHp > 0)
+            HP = MaxHP = template.BaseHp;
+
+        // Wheelset comes from the CHASSIS clonebase's DefaultWheelset (a chassis field, not a template field) —
+        // matches the client, which reads chassis+0x3c -> +0x6f4. Without a wheelset the ghost streams a
+        // wheel-less body.
+        var wheelCbid = (CloneBaseObject as CloneBases.CloneBaseVehicle)?.VehicleSpecific.DefaultWheelset ?? 0;
+        if (wheelCbid > 0)
+            WheelSet = BuildTemplateModule<WheelSet>(wheelCbid, ref coidCounter);
+
+        if (template.TurretWeaponCbid > 0)
+            WeaponTurret = BuildTemplateModule<Weapon>(template.TurretWeaponCbid, ref coidCounter);
+        if (template.FrontWeaponCbid > 0)
+            WeaponFront = BuildTemplateModule<Weapon>(template.FrontWeaponCbid, ref coidCounter);
+        if (template.MeleeWeaponCbid > 0)
+            WeaponMelee = BuildTemplateModule<Weapon>(template.MeleeWeaponCbid, ref coidCounter);
+        if (template.ArmorCbid > 0)
+            Armor = BuildTemplateModule<Armor>(template.ArmorCbid, ref coidCounter);
+
+        // Driver: the template's driver creature rides IN the car (attached as Owner, not added to the map as a
+        // separate targetable entity). The client colors a vehicle's name by its owner/driver faction — Gunny's
+        // driver #12554 is faction 0 (Hestia), so the car renders WHITE ("[Armsman 'Gunny' Sioux]"), the friendly
+        // "duel" color from retail, NOT a hostile red. Without an owner the client falls back to teal. The car's
+        // own Faction (from the SpawnPoint) still drives server-side damageability. Also the eventual AI entity.
+        if (template.DriverCbid > 0)
+        {
+            var driver = new Creature();
+            driver.LoadCloneBase(template.DriverCbid);
+            driver.SetupCBFields();
+            driver.SetCoid(coidCounter++, false);
+            driver.Level = (byte)System.Math.Max(1, System.Math.Min(255, (int)template.BaseLevel));
+            SetOwner(driver);
+        }
+    }
+
+    /// <summary>Load a sub-module (wheelset/weapon/armor) from a clonebase id and give it a unique local COID so
+    /// the ghost stream can reference it. Used only by <see cref="InitializeFromTemplate"/>.</summary>
+    private static T BuildTemplateModule<T>(int cbid, ref long coidCounter) where T : SimpleObject, new()
+    {
+        var module = new T();
+        module.LoadCloneBase(cbid);
+        module.SetupCBFields();
+        module.SetCoid(coidCounter++, false);
+        return module;
+    }
+
+    /// <summary>Repair-pad / SCAB-field heal tick: raise HP toward MaxHP by up to <paramref name="amount"/> (never
+    /// above max) and flag a stats resend so the client sees it. Returns true if any HP was restored. Driven by
+    /// RepairPadManager (mission 3050 "repair your vehicle at a SCAB field"; the pad trigger completes the
+    /// objective once health reaches 100% via the type-7 var[64]).</summary>
+    public bool ApplyRepairTick(int amount)
+    {
+        if (amount <= 0 || HP >= MaxHP)
+            return false;
+
+        HP = System.Math.Min(MaxHP, HP + amount);
+        Ghost?.SetMaskBits(StatsReSendMask);
+        return true;
     }
 
     public override void WriteToPacket(CreateSimpleObjectPacket packet)
@@ -695,13 +965,10 @@ public class Vehicle : SimpleObject
 
     public void HandleMovement(VehicleMovedPacket packet)
     {
-        if (Ghost == null)
-            return;
-
         if (packet.ObjectId != ObjectId)
             throw new Exception("WTF? Someone else moves me?");
 
-        // Update position
+        // Update position (even if ghost is not ready — exploration must still track travel).
         Position = packet.Location;
         Rotation = packet.Rotation;
         Velocity = packet.Velocity;
@@ -713,6 +980,11 @@ public class Vehicle : SimpleObject
         VehicleFlags = packet.VehicleFlags;
         Firing = packet.Firing;
 
+        // Track map exploration before the ghost-ready gate so early travel still reveals fog.
+        ExplorationManager.Instance.OnVehicleMoved(this);
+
+        if (Ghost == null)
+            return;
 
         var conn = Owner?.GetAsCharacter()?.OwningConnection as TNLConnection;
         if (conn == null || !conn.ShouldSuppressVehicleGhostMovement())
@@ -786,6 +1058,8 @@ public class Vehicle : SimpleObject
         var attackerLevel = Owner?.GetAsCreature()?.GetLevel() ?? 1;
         var attackerChar = Owner?.GetAsCharacter();
         var rng = new Random(unchecked((int)(nowMs ^ ObjectId.Coid)));
+        // Active Combat/Battle Mode effect (refire/accuracy/crit/damage modifiers); None if no mode selected.
+        var battleMode = Combat.BattleModeEffect.ForCharacter(attackerChar, attackerLevel);
 
         // Fire EVERY armed slot this tick, each against its OWN cone — mirroring the client, which loops
         // slots 0..2 (SetWeaponsFiring @0x5021d0 / FireWeaponsPrimary @0x4f50d0) and fires each set bit
@@ -853,11 +1127,33 @@ public class Vehicle : SimpleObject
 
             var weaponSpec = weapon.CloneBaseWeapon.WeaponSpecific;
 
-            // Cooldown / rate-of-fire gating (per slot, against the slot's own last-fire stamp).
+            // Overheat lock (client IsHeatOk @0x56aca0): a pure threshold, no timer — while heat >= maxHeat
+            // this slot can't fire; it auto-unlocks the moment heat cools back below max.
+            if (MaxHeat > 0 && Heat >= MaxHeat)
+                return;
+
+            // Cooldown / rate-of-fire gating (per slot, against the slot's own last-fire stamp). The active
+            // battle mode scales the cooldown (Frenzy x0.9 = fires faster, Sharpshooter/Sniper x2 = slower).
             var cooldownMs = weaponSpec.RechargeTime > 0 ? weaponSpec.RechargeTime : 500;
-            if (nowMs - lastFireMs < cooldownMs)
+            var effectiveCooldown = battleMode.RefireMultiplier > 0f
+                ? (long)(cooldownMs * battleMode.RefireMultiplier) : cooldownMs;
+            if (nowMs - lastFireMs < effectiveCooldown)
                 return;
             lastFireMs = nowMs;
+
+            // PER-SHOT HEAT — the PRIMARY heat channel (RE 2026-07-10; supersedes v273's wrong "Heat is
+            // vestigial"). Client DoFireCheck @0x56c860 -> CVOGWeapon::AdjustHeat @0x56ad00 adds the weapon's
+            // "Heat Per Shot" (WeaponSpecific.Heat = client weapon+0xd4, shown in the tooltip) to vehicle heat
+            // on every TRIGGER-PULL, before target resolution — so firing into empty air still heats up. Clamp
+            // to [0, 2*MaxHeat] (client 200% overshoot). The overheat gate above then blocks the NEXT shot until
+            // UpdatePools cools heat back below MaxHeat, giving the fire->overheat->cool->fire loop. The
+            // UpdatePools streak model stays as the SECONDARY sustained-fire term. (Weapons do NOT cost power:
+            // Power-Per-Shot is 0 on player weapons; power is the skills resource.)
+            if (weaponSpec.Heat > 0 && MaxHeat > 0)
+            {
+                Heat = System.Math.Clamp(Heat + weaponSpec.Heat, 0, MaxHeat * 2);
+                Ghost?.SetMaskBits(GhostVehicle.HeatMask);
+            }
 
             // Build this slot's fire set: (turret only) the hard Target plus any hostiles inside the
             // slot's cone. The client sends one TFID + aim dir (0x200A); the server re-derives cone hits.
@@ -877,7 +1173,7 @@ public class Vehicle : SimpleObject
                 var isSprayTarget = i > 0;
                 var dist = isSprayTarget ? targets[0].Position.Dist(tgt.Position) : 0f;
                 var (dealt, isCrit) = FireWeaponAtTarget(
-                    tgt, weaponSpec, attackerChar, attackerLevel, rng, destroyQueue, isSprayTarget, dist);
+                    tgt, weaponSpec, attackerChar, attackerLevel, rng, destroyQueue, isSprayTarget, dist, battleMode);
                 if (dealt > 0)
                     damagePacket.Hits.Add((tgt.ObjectId, dealt, true, isCrit));
             }
@@ -898,7 +1194,7 @@ public class Vehicle : SimpleObject
                 {
                     var sdist = impact.Dist(splashTgt.Position);
                     var (sdealt, sCrit) = FireWeaponAtTarget(
-                        splashTgt, weaponSpec, attackerChar, attackerLevel, rng, destroyQueue, true, sdist);
+                        splashTgt, weaponSpec, attackerChar, attackerLevel, rng, destroyQueue, true, sdist, battleMode);
                     if (sdealt > 0)
                         damagePacket.Hits.Add((splashTgt.ObjectId, sdealt, true, sCrit));
                 }
@@ -935,7 +1231,8 @@ public class Vehicle : SimpleObject
         // Primary hard target first (turret slot only — it IS the turret's lock; front/rear draw their
         // primary from their own fixed cone so they don't fire at an off-axis turret target). Included if
         // valid + in range. Accept a live target OR a no-HP mission destroyable (an active Kill target).
-        if (includeHardTarget && Target != null && !Target.IsCorpse && !Target.IsInvincible
+        if (includeHardTarget && Target != null && Target != this && Target != Owner
+            && !Target.IsCorpse && !Target.IsInvincible
             && Position.Dist(Target.Position) <= rangeMax
             && (Target.GetCurrentHP() > 0
                 || (Target is GraphicsObject && NpcInteractHandler.IsKillObjectiveTarget(Owner?.GetAsCharacter(), Target))))
@@ -1059,10 +1356,10 @@ public class Vehicle : SimpleObject
     /// </summary>
     private (short dealt, bool isCrit) FireWeaponAtTarget(ClonedObjectBase tgt, WeaponSpecific weaponSpec,
         Character attackerChar, int attackerLevel, Random rng, List<ClonedObjectBase> destroyQueue,
-        bool isSprayTarget, float dist)
+        bool isSprayTarget, float dist, Combat.BattleModeEffect battleMode)
     {
         var result = Combat.DamageCalculator.Compute(
-            attackerChar, attackerLevel, tgt, weaponSpec, rng, isSprayTarget, dist);
+            attackerChar, attackerLevel, tgt, weaponSpec, rng, isSprayTarget, dist, battleMode);
         if (result.Miss || result.Damage <= 0)
             return (0, false);
 

@@ -390,13 +390,21 @@ public partial class TNLConnection : GhostConnection
                 case GameOpcode.MapTransferRequest:
                     MapManager.Instance.HandleTransferRequestPacket(CurrentCharacter, reader);
                     break;
-                
+
+                case GameOpcode.RespawnInSector:
+                    RespawnManager.Instance.HandleRespawnInSectorPacket(CurrentCharacter, reader);
+                    break;
+
                 case GameOpcode.MissionDialogResponse:
                     HandleMissionDialogResponse(reader);
                     break;
 
                 case GameOpcode.ChangeCombatModeRequest:
                     MapManager.Instance.HandleChangeCombatModeRequest(CurrentCharacter, reader);
+                    break;
+
+                case GameOpcode.ChangeBattleModeRequest:
+                    MapManager.Instance.HandleChangeBattleModeRequest(CurrentCharacter, reader);
                     break;
 
                 case GameOpcode.ItemPickup:
@@ -691,10 +699,15 @@ public partial class TNLConnection : GhostConnection
 
         if (CurrentCharacter != null)
         {
+            // SS-04: drop ownership before teardown so chat/send paths cannot use a dead connection.
+            CurrentCharacter.SetOwningConnection(null);
             CurrentCharacter.SetMap(null);
             CurrentCharacter.CurrentVehicle.SetMap(null);
             CurrentCharacter.ClearGhost();
             CurrentCharacter.CurrentVehicle.ClearGhost();
+            // Drop living entities from the global registry before clearing the connection
+            // binding so reconnect loads a fresh character/vehicle (SS-03).
+            ObjectManager.Instance.UnregisterCharacterSession(CurrentCharacter);
             CurrentCharacter = null;
         }
 
@@ -720,10 +733,12 @@ public partial class TNLConnection : GhostConnection
 
         if (Ghosting && CurrentCharacter != null && CurrentCharacter.CurrentVehicle != null && CurrentCharacter.CurrentVehicle.Map != null)
         {
-            TryFireTutorialGateProximityTrigger(CurrentCharacter);
-
             if (!ShouldSuppressCollisionTriggers())
                 TriggerManager.Instance.CheckTriggersFor(CurrentCharacter?.CurrentVehicle);
+
+            // Repair pads / SCAB fields heal the vehicle while parked on them (mission 3050); the SCAB-field
+            // trigger then completes the objective once health hits 100% (var[64] type-7).
+            RepairPadManager.Instance.Tick(CurrentCharacter);
         }
     }
 

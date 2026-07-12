@@ -33,6 +33,38 @@ public class SectorMap
         InitializeLocalObjects();
     }
 
+    /// <summary>
+    /// Builds a minimal in-memory map for unit tests (no GLM/WAD I/O).
+    /// </summary>
+    internal static SectorMap CreateForTests(ContinentObject continentObject, Vector4 entryPoint)
+    {
+        ArgumentNullException.ThrowIfNull(continentObject);
+
+        var map = (SectorMap)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SectorMap));
+        var mapData = new MapData(continentObject);
+        typeof(MapData).GetProperty(nameof(MapData.EntryPoint))!
+            .SetValue(mapData, entryPoint);
+
+        typeof(SectorMap).GetField($"<{nameof(ContinentId)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, continentObject.Id);
+        typeof(SectorMap).GetField($"<{nameof(MapData)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, mapData);
+        typeof(SectorMap).GetField($"<{nameof(Objects)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, new Dictionary<TFID, ClonedObjectBase>());
+        typeof(SectorMap).GetField($"<{nameof(Triggers)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, new Dictionary<TFID, Trigger>());
+        typeof(SectorMap).GetField($"<{nameof(Reactions)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, new Dictionary<TFID, Reaction>());
+
+        map.LocalCoidCounter = mapData.HighestCoid + 1;
+        return map;
+    }
+
     private void InitializeLocalObjects()
     {
         // TODO: some objects are only needed on Sector? Global? Both?
@@ -405,25 +437,41 @@ public class SectorMap
     }
 
     /// <summary>
-    /// Tutorial-only reaction COIDs safe to register via 0x20B7 after map load.
-    /// Excludes triggers (activating them fires Create/Delete chains) and the bulk
-    /// reaction/trigger set (582 objects) that caused post-load AV @ 0x00610E2D.
+    /// Mission-relevant reaction COIDs to register via 0x20B7 after map load so the client's 0x206C
+    /// CVOGReaction_Lookup HITs and forwarded mission reactions (GiveMission/CompleteObjective/…) actually
+    /// apply. GENERALIZED (R2): was tutorial-707-only; now works on ANY map. Bounded to the per-player-load
+    /// chain + mission-type reactions referenced by triggers (NOT the bulk 582-object set that caused the
+    /// post-load AV @ 0x00610E2D), and self-filters off-707 (the hardcoded tutorial coids only resolve on 707).
+    /// Superset of the old tutorial set on 707, so 707 priming cannot regress. Empty on maps with no mission
+    /// reactions → the prime machinery no-ops there (same as before this change).
     /// </summary>
-    public IReadOnlyList<long> GetTutorialSectorHashPrimeCoids()
+    public IReadOnlyList<long> GetMissionReactionPrimeCoids()
     {
-        const long giveMission = 14137L;
-        const long setActiveObjective = 17935L;
-        long[] gateReactions = [17914L, 17915L, 17913L];
-
         var coids = new HashSet<long>();
+
+        // 1) The map's per-player on-load reaction chain (the grant path) — generic, any map.
         foreach (var coid in GetPerPlayerLoadReactionCoids())
             coids.Add(coid);
 
-        coids.Add(giveMission);
-        coids.Add(setActiveObjective);
-        foreach (var gate in gateReactions)
-            coids.Add(gate);
+        // 2) Tutorial-707 hardcoded coids (kept for guaranteed no-regression; self-filter off-707 below).
+        coids.Add(14137L); // GiveMission
+        coids.Add(17935L); // SetActiveObjective
+        coids.Add(17914L); coids.Add(17915L); coids.Add(17913L); // gate Delete/UnlockContObj
 
+        // 3) Generic: every mission-type reaction referenced by a trigger on this map.
+        foreach (var template in MapData.Templates.Values)
+        {
+            if (template is not TriggerTemplate trigger)
+                continue;
+            foreach (var rcoid in trigger.Reactions)
+            {
+                if (MapData.Templates.TryGetValue(rcoid, out var rt) && rt is ReactionTemplate reaction
+                    && IsMissionPrimeReactionType(reaction.ReactionType))
+                    coids.Add(rcoid);
+            }
+        }
+
+        // Keep only real ReactionTemplates on THIS map (drops the hardcoded 707 coids off-707).
         var filtered = new List<long>();
         foreach (var coid in coids)
         {
@@ -435,6 +483,11 @@ public class SectorMap
         return filtered;
     }
 
+    private static bool IsMissionPrimeReactionType(ReactionType t) => t is
+        ReactionType.GiveMission or ReactionType.CompleteObjective or ReactionType.FailMission
+        or ReactionType.SetActiveObjective or ReactionType.UnlockContObj or ReactionType.RelockContObj
+        or ReactionType.GiveMissionDialog or ReactionType.AddMissionString or ReactionType.DelMissionString;
+
     /// <summary>
     /// Replay retail InitCreateObject (0x20B7) for curated tutorial reactions only.
     /// Must run after client .fam load (ActivatePendingMap); pre-load bulk x582 AV-crashes.
@@ -445,7 +498,7 @@ public class SectorMap
         if (conn is null)
             return 0;
 
-        var coids = GetTutorialSectorHashPrimeCoids();
+        var coids = GetMissionReactionPrimeCoids();
         if (coids.Count == 0)
             return 0;
 

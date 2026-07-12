@@ -57,10 +57,32 @@ public class LogicVariableStore
             case 12: // has active objective <Value>
                 return HasActiveObjective((int)def.Value) ? True : False;
 
+            case 7: // player health percent (e.g. var[64] 'l1_playerhealth_percent') — the driver's vehicle
+                    // HP/MaxHP as a 0..1 float. Used by the SCAB-field / repair-pad missions ("repair your vehicle
+                    // at a SCAB field"): the pad trigger fires CompleteObjective only when this == 1 (full health).
+                    // Without it the var stayed at its init 0 and the objective could never complete.
+                return HealthPercent();
+
             case 0: // constant / flag
             default:
                 return _values.TryGetValue(id, out var v) ? v : def.InitialValue;
         }
+    }
+
+    /// <summary>The player's current vehicle HP as a fraction of max (0..1); 1.0 if there's no vehicle or max HP
+    /// is unknown, so a "health == 100%" gate still passes for an undamaged/uninitialized player.</summary>
+    private float HealthPercent()
+    {
+        var veh = _character?.CurrentVehicle;
+        if (veh == null)
+            return True;
+
+        var max = veh.GetMaximumHP();
+        if (max <= 0)
+            return True;
+
+        var pct = (float)veh.GetCurrentHP() / max;
+        return pct < 0f ? 0f : (pct > 1f ? 1f : pct);
     }
 
     public void Set(int id, float value)

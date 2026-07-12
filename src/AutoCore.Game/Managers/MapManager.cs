@@ -1,5 +1,6 @@
 ﻿namespace AutoCore.Game.Managers;
 
+using AutoCore.Game.CloneBases;
 using AutoCore.Game.Entities;
 using AutoCore.Game.Map;
 using AutoCore.Game.Packets.Sector;
@@ -11,6 +12,12 @@ using AutoCore.Utils.Memory;
 public class MapManager : Singleton<MapManager>
 {
     private Dictionary<int, SectorMap> SectorMaps { get; } = new();
+
+    /// <summary>Optional map resolver for unit tests. When set, <see cref="TransferCharacterToMap"/> uses it instead of <see cref="GetMap"/>.</summary>
+    internal Func<int, SectorMap> ResolveMapForTests { get; set; }
+
+    /// <summary>When true, map transfer re-scopes ghosts but skips create packets (needs clonebase data). Production always leaves this false.</summary>
+    internal bool SuppressCreatePacketsForTests { get; set; }
 
     public bool Initialize()
     {
@@ -134,7 +141,15 @@ public class MapManager : Singleton<MapManager>
 
         try
         {
-            var map = GetMap(continentId);
+            if (!MapTransferPreconditions.TryValidate(character, out var failure))
+            {
+                Logger.WriteLog(LogType.Error, MapTransferPreconditions.Describe(failure));
+                return false;
+            }
+
+            var connection = character.OwningConnection;
+
+            var map = ResolveMapForTests != null ? ResolveMapForTests(continentId) : GetMap(continentId);
             if (map == null)
             {
                 Logger.WriteLog(LogType.Error, $"Trying to transfer to non-existant map: {continentId}!");
@@ -144,9 +159,12 @@ public class MapManager : Singleton<MapManager>
             var mapInfoPacket = new MapInfoPacket();
             map.Fill(mapInfoPacket);
 
-            character.OwningConnection.ResetGhosting();
-            character.OwningConnection.SendGamePacket(mapInfoPacket, skipOpcode: true);
+            // Tear down old-map ghosts first so the client does not apply creature updates against objects
+            // from the previous sector while MapInfo loads the new one.
+            connection.ResetGhosting();
 
+            // Move server-side state onto the destination map BEFORE restarting ghosting so scope queries
+            // (ObjectsInRange) see the new continent's entities.
             character.SetMap(map);
             character.Position = map.MapData.EntryPoint.ToVector3();
             character.Rotation = Quaternion.Default;
@@ -154,6 +172,16 @@ public class MapManager : Singleton<MapManager>
             character.CurrentVehicle.SetMap(map);
             character.CurrentVehicle.Position = character.Position;
             character.CurrentVehicle.Rotation = character.Rotation;
+
+            connection.SendGamePacket(mapInfoPacket, skipOpcode: true);
+
+            // Restart ghosting, re-scope self/vehicle, and re-send create packets. ResetGhosting alone leaves
+            // Ghosting/Scoping off until this runs — and global map NPCs (MapNpcIdentity high COIDs) need the
+            // create packets to render. Fixes post-transfer invisible NPCs + GhostCreature crash 0x005D262A.
+            connection.ReestablishGhostingAfterMapTransfer(character, sendCreatePackets: !SuppressCreatePacketsForTests);
+
+            Logger.WriteLog(LogType.Network,
+                $"Transferred character {character.ObjectId.Coid} to map {continentId} and re-established ghosting.");
 
             return true;
         }
@@ -194,5 +222,113 @@ public class MapManager : Singleton<MapManager>
         };
 
         character.OwningConnection.SendGamePacket(response);
+    }
+
+    /// <summary>
+    /// 0x20BB EMSG_Sector_ChangeBattleMode_Request — the player picked a Combat/Battle Mode. Store the
+    /// selected mode INDEX on the character (0/1/2, or -1 to clear) and ack; the combat pipeline
+    /// (<see cref="Combat.BattleModeEffect"/>) applies the effect. The client is server-authoritative here:
+    /// it only self-casts the mode skill + updates its HUD after this success ack. Distinct from
+    /// ChangeCombatMode (Power Distribution) above.
+    /// </summary>
+    public void HandleChangeBattleModeRequest(Character character, BinaryReader reader)
+    {
+        var packet = new ChangeBattleModeRequestPacket();
+        packet.Read(reader);
+
+        // Mode is a signed index: 0/1/2 = the class's three modes, 0xFF(-1) = clear. Ignore anything else.
+        int index = (sbyte)packet.Mode;
+        if (index < -1 || index > 2)
+            return;
+
+        var prevIndex = character.ActiveBattleMode;
+        character.ActiveBattleMode = index;
+
+        var response = new ChangeBattleModeResponsePacket
+        {
+            CharacterCoid = packet.CharacterCoid,
+            Mode = packet.Mode,
+            Success = true
+        };
+
+        character.OwningConnection.SendGamePacket(response);
+
+        // Drive the client's skill-cast lifecycle. On our ack the client casts the mode skill on itself
+        // (CVOGCharacter::ChangeBattleMode), which QUEUES the cast; until that queued cast is resolved,
+        // the client's CanCast blocks the NEXT mode with error 6 "You're already actively using a skill!"
+        // (RE 2026-07-09). The 0x2031 SkillStatusEffect handler pops the skill queue (PopSkillQueue), so
+        // we send it to drain the queue after each change — the retail server did the same.
+        SendBattleModeSkillEffect(character, index, prevIndex);
+    }
+
+    /// <summary>Send the 0x2031 SkillStatusEffect that resolves the client's queued battle-mode cast (so
+    /// the skill queue drains and further mode switches aren't blocked). Select = apply (status 0);
+    /// clear = toggle-off (status 0x11, which pops the queue directly). Caster/target = the character
+    /// (a vehicle target's stat-write path is null on this client — see ChatManager /boostskill).</summary>
+    private void SendBattleModeSkillEffect(Character character, int index, int prevIndex)
+    {
+        if (character.OwningConnection == null || character.CurrentVehicle == null)
+            return;
+
+        var casterTfid = new TFID(character.ObjectId.Coid, character.ObjectId.Global);
+
+        if (index >= 0)
+        {
+            var skillId = ResolveBattleModeSkill(character, index);
+            if (skillId <= 0)
+                return;
+
+            var pkt = new SkillStatusEffectPacket
+            {
+                SkillId = skillId,
+                Level = 1,
+                Duration = 3000,
+                Status = 0,          // apply/success -> Skill_GenericCast pops the queue
+                CooldownFlag = 1,    // catalog lookup by (skillId, level)
+                Caster = casterTfid,
+            };
+            pkt.Targets.Add((casterTfid, 0, 0));
+            character.OwningConnection.SendGamePacket(pkt);
+        }
+        else
+        {
+            // Clear to neutral: toggle-off status pops the local skill queue directly and cancels the
+            // previously-active mode skill client-side.
+            var skillId = prevIndex >= 0 ? ResolveBattleModeSkill(character, prevIndex) : 0;
+
+            var pkt = new SkillStatusEffectPacket
+            {
+                SkillId = skillId,
+                Level = 1,
+                Status = 0x11,       // toggle-off -> direct PopSkillQueue on the local player
+                CooldownFlag = 1,
+                Caster = casterTfid,
+            };
+            pkt.Targets.Add((casterTfid, 0, 0));
+            character.OwningConnection.SendGamePacket(pkt);
+        }
+    }
+
+    /// <summary>Resolve the CBID of the character's Nth battle-mode skill (index 0/1/2) from its
+    /// (race, class) tConfigNewCharacters row (IDSkillBattleMode1/2/3).</summary>
+    private static int ResolveBattleModeSkill(Character character, int index)
+    {
+        if (character.CloneBaseObject is not CloneBaseCharacter cb)
+            return 0;
+
+        var race = cb.CharacterSpecific.Race;
+        var cls = cb.CharacterSpecific.Class;
+        var cfg = AssetManager.Instance.GetConfigNewCharacterFor(race, cls)
+                  ?? AssetManager.Instance.GetConfigNewCharacterFallback(race, cls);
+        if (cfg == null)
+            return 0;
+
+        return index switch
+        {
+            0 => (int)cfg.SkillBattleMode1,
+            1 => (int)cfg.SkillBattleMode2,
+            2 => (int)cfg.SkillBattleMode3,
+            _ => 0,
+        };
     }
 }

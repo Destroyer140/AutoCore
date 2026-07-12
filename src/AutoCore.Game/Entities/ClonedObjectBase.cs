@@ -16,6 +16,12 @@ public abstract class ClonedObjectBase
     public int CBID => CloneBaseObject?.CloneBaseSpecific.CloneBaseId ?? -1;
     
     public int Faction { get; set; }
+
+    /// <summary>On-death trigger coid carried by a dynamically-spawned entity that has no map-template row of its
+    /// own (e.g. a template vehicle spawned from a SpawnPoint copies the SpawnPoint's TriggerEvents[0] here).
+    /// FireOnDeathTrigger checks this before the MapData.Templates lookup. -1 = none.</summary>
+    public long OnDeathTriggerCoid { get; set; } = -1;
+
     public GhostObject Ghost { get; protected set; }
     //public int LastServerUpdate { get; protected set; }
     //public int TimeOfDeath { get; protected set; }
@@ -224,12 +230,23 @@ public abstract class ClonedObjectBase
     public virtual void OnDeath(DeathType deathType)
     {
         //TimeOfDeath = Environment.TickCount; // TODO: linux time or what?
-        Ghost?.SetMaskBits(8);
+        Ghost?.SetMaskBits(GhostObject.HealthMask);
 
         IsCorpse = true;
-        // TODO: DeathType?
+        DeathType = deathType;
 
         TriggerManager.Instance.FireOnDeathTrigger(this);
+    }
+
+    /// <summary>
+    /// Clears corpse state after INC respawn / revive. Subclasses restore HP.
+    /// </summary>
+    public virtual void Revive()
+    {
+        IsCorpse = false;
+        DeathType = DeathType.Silent;
+        Murderer = new TFID();
+        Ghost?.SetMaskBits(GhostObject.HealthMask);
     }
 
     public int GetIDFaction()

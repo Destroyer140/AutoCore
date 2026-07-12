@@ -92,6 +92,46 @@ public static class WadXmlWorldDataLoader
         return byTier;
     }
 
+    /// <summary>
+    /// Load the tVehicleTemplate table (wad.xml) keyed by IDVehicleTemplate (the template index / the identity
+    /// stamped on a spawned template vehicle at client vehicle+0x14c). Used by SpawnPoint template-vehicle
+    /// spawning (e.g. Gunny's car #580 for Final Exam 3037). See VehicleTemplate + the design report.
+    /// </summary>
+    public static IDictionary<int, VehicleTemplate> LoadVehicleTemplates(string wadXmlPath)
+    {
+        var doc = XDocument.Load(wadXmlPath);
+        var section = doc.Descendants("tVehicleTemplate").FirstOrDefault();
+
+        var dict = new Dictionary<int, VehicleTemplate>();
+        if (section == null)
+            return dict;
+
+        foreach (var row in section.Elements("row"))
+        {
+            var id = GetInt(row, "IDVehicleTemplate", defaultValue: -1);
+            if (id < 0)
+                continue;
+
+            dict[id] = new VehicleTemplate
+            {
+                Id = id,
+                ChassisCbid = GetInt(row, "CBIDVehicle", defaultValue: -1),
+                DriverCbid = GetInt(row, "CBIDDriver", defaultValue: -1),
+                TurretWeaponCbid = GetInt(row, "CBIDWeaponTurret", defaultValue: -1),
+                FrontWeaponCbid = GetInt(row, "CBIDWeaponFront", defaultValue: -1),
+                DropWeaponCbid = GetInt(row, "CBIDWeaponDrop", defaultValue: -1),
+                MeleeWeaponCbid = GetInt(row, "CBIDWeaponMelee", defaultValue: -1),
+                ArmorCbid = GetInt(row, "CBIDArmor", defaultValue: -1),
+                BaseLevel = (short)GetInt(row, "sinBaseLevel", defaultValue: 0),
+                BaseHp = GetInt(row, "intBaseHP", defaultValue: 1),
+                LootTableId = GetInt(row, "intLootTableID", defaultValue: -1),
+                Name = GetString(row, "strShortDesc") ?? string.Empty,
+            };
+        }
+
+        return dict;
+    }
+
     public static IDictionary<int, ContinentObject> LoadContinentObjects(string wadXmlPath)
     {
         var doc = XDocument.Load(wadXmlPath);

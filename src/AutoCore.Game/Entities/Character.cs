@@ -1,5 +1,4 @@
 ﻿using Microsoft.EntityFrameworkCore;
-using System.Text.Json;
 
 namespace AutoCore.Game.Entities;
 
@@ -11,13 +10,8 @@ using AutoCore.Game.Structures;
 using AutoCore.Game.TNL;
 using AutoCore.Game.TNL.Ghost;
 
-public class Character : Creature
+public partial class Character : Creature
 {
-    private const int TutorialContinentId = 707;
-    // wad.xml map 707 areas 1–6; bit N = explored area id N.
-    private const uint TutorialContinentExploredBits = (1u << 1) | (1u << 2) | (1u << 3)
-        | (1u << 4) | (1u << 5) | (1u << 6);
-
     #region Properties
     #region Database Character Data
     private CharacterData DBData { get; set; }
@@ -41,14 +35,68 @@ public class Character : Creature
     public uint SkinColor => DBData.SkinColor;
     public uint SpecialityColor => DBData.SpecialityColor;
     public float ScaleOffset => DBData.ScaleOffset;
-    public int LastTownId => DBData.LastTownId;
-    public int LastStationMapId => DBData.LastStationMapId;
-    public int LastStationId => DBData.LastStationId;
-    public new byte Level => DBData.Level;
+    public int LastTownId => DBData?.LastTownId ?? -1;
+    public int LastStationMapId => DBData?.LastStationMapId ?? -1;
+    public int LastStationId => DBData?.LastStationId ?? -1;
+    public new byte Level => DBData?.Level ?? 1;
 
     /// <summary>Persistent stat block (attributes, currency, xp, mana). Loaded/created in LoadFromDB.</summary>
     public CharacterStats Stats { get; private set; }
     #endregion
+
+    private int _runtimeLastStationId = -1;
+    private int _runtimeLastStationMapId = -1;
+    private bool _hasRuntimeLastStation;
+    private bool _hasRuntimeLastStationPose;
+    private Vector3 _runtimeLastStationPosition;
+    private Quaternion _runtimeLastStationRotation = Quaternion.Default;
+
+    /// <summary>
+    /// Records the last repair station the player visited (MarkRepairStation reaction).
+    /// Stores pad pose for respawn; also writes ids through to <see cref="DBData"/> when loaded.
+    /// </summary>
+    public void SetLastRepairStation(int stationId, int stationMapId, Vector3? position = null, Quaternion? rotation = null)
+    {
+        _runtimeLastStationId = stationId;
+        _runtimeLastStationMapId = stationMapId;
+        _hasRuntimeLastStation = true;
+
+        if (position.HasValue)
+        {
+            _runtimeLastStationPosition = position.Value;
+            _runtimeLastStationRotation = rotation ?? Quaternion.Default;
+            _hasRuntimeLastStationPose = true;
+        }
+
+        if (DBData != null)
+        {
+            DBData.LastStationId = stationId;
+            DBData.LastStationMapId = stationMapId;
+        }
+    }
+
+    /// <summary>Effective last station id (runtime mark preferred over DB defaults).</summary>
+    public int GetLastStationId() =>
+        _hasRuntimeLastStation ? _runtimeLastStationId : (DBData?.LastStationId ?? -1);
+
+    /// <summary>Effective last station map id (runtime mark preferred over DB defaults).</summary>
+    public int GetLastStationMapId() =>
+        _hasRuntimeLastStation ? _runtimeLastStationMapId : (DBData?.LastStationMapId ?? -1);
+
+    /// <summary>True when MarkRepairStation stored a concrete pad pose this session.</summary>
+    public bool TryGetLastStationPose(out Vector3 position, out Quaternion rotation)
+    {
+        if (_hasRuntimeLastStationPose)
+        {
+            position = _runtimeLastStationPosition;
+            rotation = _runtimeLastStationRotation;
+            return true;
+        }
+
+        position = default;
+        rotation = Quaternion.Default;
+        return false;
+    }
 
     public override byte GetLevel() => Level;
 
@@ -62,6 +110,11 @@ public class Character : Creature
     public byte GMLevel { get; set; }
     public TNLConnection OwningConnection { get; private set; }
     public Vehicle CurrentVehicle { get; private set; }
+
+    /// <summary>Selected Combat/Battle Mode index (0/1/2), or -1 = none. Set by ChangeBattleModeRequest
+    /// 0x20BB, read by the combat pipeline (see <see cref="Combat.BattleModeEffect"/>). Session-only —
+    /// the client re-selects each session, so this is not persisted.</summary>
+    public int ActiveBattleMode { get; set; } = -1;
 
     // Mission tracking
     public List<CharacterQuest> CurrentQuests { get; } = new();
@@ -130,6 +183,15 @@ public class Character : Creature
         OwningConnection = owningConnection;
     }
 
+    /// <summary>
+    /// Test/helper hook to attach a vehicle without loading from the character database.
+    /// </summary>
+    internal void SetCurrentVehicleForTests(Vehicle vehicle)
+    {
+        CurrentVehicle = vehicle;
+        vehicle?.SetOwner(this);
+    }
+
     public override Character GetAsCharacter() => this;
     public override Character GetSuperCharacter(bool includeSummons) => this;
 
@@ -162,6 +224,8 @@ public class Character : Creature
         Faction = CloneBaseObject.SimpleObjectSpecific.Faction;
         TeamFaction = CloneBaseObject.SimpleObjectSpecific.Faction;
 
+        LoadExplorations(context);
+
         // TODO: set up stuff, fields, baseclasses, etc
 
         return true;
@@ -172,13 +236,18 @@ public class Character : Creature
     {
         DBData.Level = level;
 
-        using var context = new CharContext();
-        var row = context.Characters.FirstOrDefault(c => c.Coid == DBData.Coid);
-        if (row != null)
+        using (var context = new CharContext())
         {
-            row.Level = level;
-            context.SaveChanges();
+            var row = context.Characters.FirstOrDefault(c => c.Coid == DBData.Coid);
+            if (row != null)
+            {
+                row.Level = level;
+                context.SaveChanges();
+            }
         }
+
+        // Level feeds max HP + the max-power/heat level term -> refresh the vehicle pools and re-send them.
+        CurrentVehicle?.ComputeAndSetMaxHitPoints();
     }
 
     /// <summary>
@@ -191,8 +260,15 @@ public class Character : Creature
         Level = Level,
         Currency = Stats.Currency,
         Experience = Stats.Experience,
-        CurrentMana = Stats.CurrentMana,
-        MaxMana = Stats.MaxMana,
+        // Power pool: the client's DecodeLevelPacket @0x531e90 writes char+0x12c (power CURRENT) and char+0x12e
+        // (power MAX) DIRECTLY from this packet's mana fields (wire +0x34/+0x36), unclamped, with NO seat /
+        // powerplant / stats-char-accessor gate. So this packet is the authoritative, deterministic way to show
+        // correct power on FIRST login. Source both from the live computed vehicle pool (ComputeAndSetMaxHitPoints
+        // already filled Power=MaxPower=33 at spawn, Sector.cs) instead of the DB-default 100 — that stale 100 was
+        // exactly what stamped char+0x12c/+0x12e to 100. This REPLACES the v275 powerplant unequip/equip dance
+        // (and its "powerplant fitted" login SFX). Falls back to persisted Stats on town/on-foot maps (MaxPower==0).
+        CurrentMana = (CurrentVehicle != null && CurrentVehicle.MaxPower > 0) ? (short)CurrentVehicle.Power : Stats.CurrentMana,
+        MaxMana = (CurrentVehicle != null && CurrentVehicle.MaxPower > 0) ? (short)CurrentVehicle.MaxPower : Stats.MaxMana,
         AttributeTech = Stats.AttributeTech,
         AttributeCombat = Stats.AttributeCombat,
         AttributeTheory = Stats.AttributeTheory,
@@ -208,9 +284,14 @@ public class Character : Creature
         if (Stats == null)
             return;
 
-        using var context = new CharContext();
-        context.CharacterStats.Update(Stats);
-        context.SaveChanges();
+        using (var context = new CharContext())
+        {
+            context.CharacterStats.Update(Stats);
+            context.SaveChanges();
+        }
+
+        // Theory feeds max power, Tech feeds max heat -> refresh the vehicle pools and re-send them.
+        CurrentVehicle?.ComputeAndSetMaxHitPoints();
     }
 
     public bool LoadCurrentVehicle(CharContext context, bool isInCharacterSelection = false)
@@ -294,35 +375,17 @@ public class Character : Creature
             extendedCharPacket.NumDisciplines = 0;
             extendedCharPacket.NumSkills = 0;
 
-            // Ghidra FUN_008146b0 (0x2016): ContinentUnlocked -> FUN_00520890/FUN_005208c0.
-            // All-zero bits made FUN_00946c00 type-0x20 "You discovered %s!" fire on Rogers X (0x2072).
-            if (Map?.ContinentId == TutorialContinentId)
-            {
-                extendedCharPacket.ContinentUnlocked[0] = new CharacterExploration
-                {
-                    ContinentId = TutorialContinentId,
-                    ExploredBits = TutorialContinentExploredBits
-                };
-            }
+            // FirstTimeFlags (tips/hints) from the account bitmap + real map exploration.
+            WriteFirstTimeFlags(extendedCharPacket);
+            WriteExploration(extendedCharPacket);
 
-            // Load FirstTimeFlags from Account
-            if (OwningConnection?.Account != null)
-            {
-                extendedCharPacket.FirstTimeFlags[0] = OwningConnection.Account.FirstFlags1;
-                extendedCharPacket.FirstTimeFlags[1] = OwningConnection.Account.FirstFlags2;
-                extendedCharPacket.FirstTimeFlags[2] = OwningConnection.Account.FirstFlags3;
-                extendedCharPacket.FirstTimeFlags[3] = OwningConnection.Account.FirstFlags4;
-
-                // #region agent log
-                try { var logData = new { location = "Character.cs:171", message = "Populated FirstTimeFlags from Account", data = new { accountId = OwningConnection.Account.Id, FirstFlags1 = OwningConnection.Account.FirstFlags1, FirstFlags2 = OwningConnection.Account.FirstFlags2, FirstFlags3 = OwningConnection.Account.FirstFlags3, FirstFlags4 = OwningConnection.Account.FirstFlags4 }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "F" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-                // #endregion
-            }
-            else
-            {
-                // #region agent log
-                try { var logData = new { location = "Character.cs:179", message = "OwningConnection or Account is null, FirstTimeFlags will be zeros", data = new { hasOwningConnection = OwningConnection != null, hasAccount = OwningConnection?.Account != null }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "F" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-                // #endregion
-            }
+            // NOTE: no tutorial fog pre-seed here. It used to write areas 1-6 of continent 707 into the
+            // create packet as "explored" for fresh characters, intending to suppress the client's
+            // "You discovered %s!" toast — but it did the opposite: setting those area bits in the extended
+            // packet IS what makes the client announce them, producing the on-spawn discovery spam, while
+            // the real exploration system (ExplorationManager.TryDiscoverAt on login force-sample + movement)
+            // still re-revealed and re-toasted each area on arrival = a double announcement. The map now
+            // starts authentically fogged and each area toasts exactly once, when actually reached.
 
             AutoCore.Utils.Logger.WriteLog(AutoCore.Utils.LogType.Debug,
                 $"Character.WriteToPacket: Extended char quests={extendedCharPacket.NumCurrentQuests}");

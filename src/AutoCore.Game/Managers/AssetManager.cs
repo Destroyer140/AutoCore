@@ -394,6 +394,38 @@ public class AssetManager : Singleton<AssetManager>
         }
     }
 
+    // --- Vehicle templates (tVehicleTemplate) -----------------------------------------------------------
+    // Lazy-loaded once from wad.xml + cached. A "template vehicle" is an AI car built from a chassis + driver +
+    // weapon/armor clonebases at spawn time, keyed by its template index (NOT a clonebase id). See
+    // VehicleTemplate + SpawnPoint template-vehicle spawning (Gunny's Final-Exam car #580).
+    private IDictionary<int, VehicleTemplate> _vehicleTemplates;
+
+    private IDictionary<int, VehicleTemplate> VehicleTemplates
+    {
+        get
+        {
+            if (_vehicleTemplates == null)
+            {
+                try
+                {
+                    var wadXmlPath = Path.Combine(GamePath, "wad.xml");
+                    _vehicleTemplates = File.Exists(wadXmlPath)
+                        ? WadXmlWorldDataLoader.LoadVehicleTemplates(wadXmlPath)
+                        : new Dictionary<int, VehicleTemplate>();
+                }
+                catch
+                {
+                    _vehicleTemplates = new Dictionary<int, VehicleTemplate>();
+                }
+            }
+            return _vehicleTemplates;
+        }
+    }
+
+    /// <summary>Look up a tVehicleTemplate row by template index (e.g. 580 = Gunny's Final-Exam car), or null.</summary>
+    public VehicleTemplate GetVehicleTemplate(int templateId)
+        => VehicleTemplates.TryGetValue(templateId, out var t) ? t : null;
+
     /// <summary>Pick a random creature enhancement for the given SIGNED tier (the sinLevelAdjust key a spawn's
     /// LevelOffset selects), or null if that tier has no authored enhancement. Mirrors SelectRandomEnhancement
     /// @0x5685e0 — a uniform pick among the enhancements sharing that tier.</summary>

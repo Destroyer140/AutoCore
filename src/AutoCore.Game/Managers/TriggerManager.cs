@@ -1,6 +1,8 @@
 ﻿namespace AutoCore.Game.Managers;
 
 using AutoCore.Game.Entities;
+using AutoCore.Game.Map;
+using AutoCore.Game.Mission;
 using AutoCore.Game.Structures;
 using AutoCore.Utils;
 using AutoCore.Utils.Memory;
@@ -27,6 +29,10 @@ public class TriggerManager : Singleton<TriggerManager>
     private readonly AutoCore.Utils.Timer.Timer _delayTimer = new();
     private long _delayedFireSeq;
 
+    // Per-player one-shot guard for the map-707 airlock barrier-clear (see Map707Airlock). Keyed by the
+    // driving object's coid; cleared on map-leave (ClearTriggersFor) so a relog / re-run re-arms it.
+    private readonly ConcurrentDictionary<long, bool> _airlockCleared = new();
+
     public void Update(long delta) => _delayTimer.Update(delta);
 
     /// <summary>
@@ -50,6 +56,22 @@ public class TriggerManager : Singleton<TriggerManager>
         var map = activator?.Map;
         if (map == null)
             return;
+
+        // --- Map-707 tutorial airlock: speed-proof override (see Map707Airlock / airlock_two_system_re.md) ---
+        if (map.ContinentId == Map707Airlock.MapId)
+        {
+            // Kill the auto re-close: dropping the 18s big-door close timer (17903) collapses the entire
+            // close chain (17903 -> var218 -> 17933 -> 16343), so the door never auto-shuts and the
+            // "invisible wall in an open doorway" desync can't recur. Re-seal is done on turn-in instead.
+            if (trigger.ObjectId.Coid == Map707Airlock.AutoCloseTimerCoid)
+                return;
+
+            // On the FIRST airlock entry volume the player hits, deterministically forward both physics-barrier
+            // Deletes on a short fixed clock so the client drops both walls before any drive speed reaches them.
+            // The native FX cascade still fires below (kept scenic) — this only guarantees the functional part.
+            if (Map707Airlock.EntryTriggerCoids.Contains(trigger.ObjectId.Coid))
+                ScheduleAirlockBarrierClear(activator, map);
+        }
 
         if (trigger.Template.ActivateDelay > 0f)
         {
@@ -81,6 +103,31 @@ public class TriggerManager : Singleton<TriggerManager>
     }
 
     /// <summary>
+    /// Map-707 airlock: schedule the two physics-barrier Delete reactions (Map707Airlock.BarrierClearReactions)
+    /// to forward ~0.25s after the player enters, once per player-run. Native FX keeps playing; this just makes
+    /// the FUNCTIONAL barrier removal deterministic instead of buried behind the native cascade's 10-16s of
+    /// delays. HandleDelete is idempotent, so the native cascade re-firing the same Deletes later is a no-op.
+    /// Timer name is keyed by the driver coid so concurrent players in the airlock don't share a timer slot.
+    /// </summary>
+    private void ScheduleAirlockBarrierClear(ClonedObjectBase activator, SectorMap map)
+    {
+        var actorCoid = activator.ObjectId.Coid;
+        if (!_airlockCleared.TryAdd(actorCoid, true))
+            return; // already scheduled this run for this player
+
+        _delayTimer.Add($"airlock_clear_{actorCoid}", 250, false, () =>
+        {
+            if (activator.Map != map)
+                return; // left the map before it fired
+
+            Logger.WriteLog(LogType.Debug,
+                "Map707 airlock: forwarding deterministic barrier-clear {0} for driver {1}",
+                string.Join(",", Map707Airlock.BarrierClearReactions), actorCoid);
+            map.TriggerReactions(activator, Map707Airlock.BarrierClearReactions);
+        });
+    }
+
+    /// <summary>
     /// RE-verified (2026-07-06): every dying CVOGEntity (client CVOGEntity_EnterDeathState @0x519d80 -
     /// universal for Creature/Vehicle/GraphicsObject, also reached from CVOGGraphicsObject_ApplyDamageDelta)
     /// reads a per-PLACED-INSTANCE 3-slot "TriggerEvents" field (ObjectTemplate.TriggerEvents - already
@@ -103,13 +150,24 @@ public class TriggerManager : Singleton<TriggerManager>
         if (map == null)
             return;
 
-        if (!map.MapData.Templates.TryGetValue(deadObject.ObjectId.Coid, out var template)
-            || template.TriggerEvents == null || template.TriggerEvents.Length == 0)
+        // A dynamically-spawned entity (e.g. a template vehicle from a SpawnPoint) has no MapData.Templates row of
+        // its own but carries its SpawnPoint's on-death trigger here — check it first (e.g. Gunny's car death fires
+        // trigger 15818 -> spawn GunnySiouxII + unlock Back Range).
+        long triggerCoid;
+        if (deadObject.OnDeathTriggerCoid >= 0)
+        {
+            triggerCoid = deadObject.OnDeathTriggerCoid;
+        }
+        else if (map.MapData.Templates.TryGetValue(deadObject.ObjectId.Coid, out var template)
+            && template.TriggerEvents != null && template.TriggerEvents.Length > 0)
+        {
+            triggerCoid = template.TriggerEvents[0];
+        }
+        else
         {
             return;
         }
 
-        var triggerCoid = template.TriggerEvents[0];
         if (triggerCoid < 0)
             return;
 
@@ -210,6 +268,9 @@ public class TriggerManager : Singleton<TriggerManager>
         {
             _activeTriggers.TryRemove(key, out _);
         }
+
+        // Re-arm the map-707 airlock barrier-clear for this player's next run (relog / re-entry).
+        _airlockCleared.TryRemove(objectCoid, out _);
     }
 
     /// <summary>

@@ -4,6 +4,7 @@ using System.Linq;
 using AutoCore.Game.Constants;
 using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Managers;
+using AutoCore.Game.Map;
 using AutoCore.Game.Packets.Sector;
 using AutoCore.Game.Structures;
 using AutoCore.Utils;
@@ -303,7 +304,6 @@ public class Reaction : ClonedObjectBase
             case ReactionType.OpenArena:
             case ReactionType.OpenClanManager:
             case ReactionType.OpenSkillTrainer:
-            case ReactionType.MarkRepairStation:
             case ReactionType.SpawnCollide:
             case ReactionType.CaptureOutpost:
             case ReactionType.SetPatrolDistance:
@@ -340,10 +340,16 @@ public class Reaction : ClonedObjectBase
                 return HandleGiveMission(activator);
 
             case ReactionType.CompleteObjective:
+                return HandleCompleteObjective(activator);
+
             case ReactionType.FailMission:
+                return HandleFailMission(activator);
+
             case ReactionType.AddMissionString:
             case ReactionType.DelMissionString:
-                Logger.WriteLog(LogType.Debug, $"Mission reaction {Template.ReactionType} triggered for reaction {Template.COID}");
+                // Client-authoritative journal strings: the client self-applies via the 0x206C forward
+                // (CVOGSectorMap::Add/DelMissionString). No server-side string store yet (persistence TODO).
+                Logger.WriteLog(LogType.Debug, $"MissionString reaction {Template.ReactionType} {Template.COID} (forward-only)");
                 return true;
 
             case ReactionType.GiveMissionDialog:
@@ -376,6 +382,9 @@ public class Reaction : ClonedObjectBase
 
             case ReactionType.TransferMap:
                 return HandleTransferMap(activator);
+
+            case ReactionType.MarkRepairStation:
+                return HandleMarkRepairStation(activator);
 
             case ReactionType.ResetTrigger:
                 return HandleResetTrigger(activator);
@@ -420,6 +429,81 @@ public class Reaction : ClonedObjectBase
             "GiveMission: tracked mission {0} on server for {1}",
             missionId,
             character.Name);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Scripted objective completion (reaction type 31). Mirrors the server-side objective advance ONLY;
+    /// the client self-completes via the forwarded 0x206C reaction (client CompleteObjective @0x533f90
+    /// FORCE-completes N and auto-starts N+1). MUST NOT send 0x2070/0x2071 — that is the player-action
+    /// channel (NpcInteractHandler) and sending it here would double-advance. GenericVar1 = the OBJECTIVE id.
+    /// Idempotent: a re-fired reaction cannot advance past the already-active objective.
+    /// </summary>
+    private bool HandleCompleteObjective(ClonedObjectBase activator)
+    {
+        var objectiveId = Template.GenericVar1;
+        var character = GetCharacterFromActivator(activator);
+        if (character == null || objectiveId <= 0)
+            return true;
+
+        var mission = AssetManager.Instance.GetMissionByObjectiveId(objectiveId);
+        var objective = AssetManager.Instance.GetObjectiveById(objectiveId);
+        if (mission == null || objective == null)
+            return true;
+
+        var quest = character.CurrentQuests.FirstOrDefault(q => q.MissionId == mission.Id);
+        if (quest == null)
+            return true; // not granted server-side — 0x206C forward only
+
+        // Idempotent guard: only advance when this objective is the active (or an earlier) one.
+        if (quest.ActiveObjectiveSequence > objective.Sequence)
+            return true;
+
+        var hasNext = mission.Objectives.Values.Any(o => o.Sequence > objective.Sequence);
+        if (hasNext)
+        {
+            quest.ActiveObjectiveSequence = mission.Objectives.Values
+                .Where(o => o.Sequence > objective.Sequence)
+                .Min(o => o.Sequence);
+            Logger.WriteLog(LogType.Debug,
+                "CompleteObjective reaction {0}: mission={1} obj={2} -> seq {3} (server mirror, no opcode)",
+                Template.COID, mission.Id, objectiveId, quest.ActiveObjectiveSequence);
+        }
+        else
+        {
+            quest.State = 1;
+            if (!character.CompletedMissionIds.Contains(quest.MissionId))
+                character.CompletedMissionIds.Add(quest.MissionId);
+            character.CurrentQuests.Remove(quest);
+            Logger.WriteLog(LogType.Debug,
+                "CompleteObjective reaction {0}: mission={1} obj={2} COMPLETED mission (server mirror, no opcode)",
+                Template.COID, mission.Id, objectiveId);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Scripted mission failure (reaction type 72). Mirrors server state (removes the quest) ONLY; the client
+    /// self-fails via the forwarded 0x206C reaction (client FailMission @0x52da30). MUST NOT send 0x20B2 —
+    /// that is the player-action channel. GenericVar1 = mission id. Idempotent (no-op if not tracked).
+    /// </summary>
+    private bool HandleFailMission(ClonedObjectBase activator)
+    {
+        var missionId = Template.GenericVar1;
+        var character = GetCharacterFromActivator(activator);
+        if (character == null || missionId <= 0)
+            return true;
+
+        var quest = character.CurrentQuests.FirstOrDefault(q => q.MissionId == missionId);
+        if (quest != null)
+        {
+            character.CurrentQuests.Remove(quest);
+            Logger.WriteLog(LogType.Debug,
+                "FailMission reaction {0}: removed mission {1} for {2} (server mirror, no opcode)",
+                Template.COID, missionId, character.Name);
+        }
 
         return true;
     }
@@ -634,6 +718,17 @@ public class Reaction : ClonedObjectBase
                     $"Activate reaction {Template.COID}: cascading trigger {objectCoid} reactions=[{string.Join(",", trigger.Template.Reactions)}]" +
                     (trigger.Template.ActivateDelay > 0f ? $" (deferred {trigger.Template.ActivateDelay}s)" : ""));
                 TriggerManager.Instance.FireTriggerReactions(activator, trigger);
+                continue;
+            }
+
+            // "Activate <SpawnPoint>": instantiate the point's (template-vehicle) slot. The client's
+            // CVOGSpawnPoint::CreateAIList spawns on Activate; AutoCore previously only cascaded to Triggers, so a
+            // template-vehicle spawn (Final Exam 14142 Activate[14138] -> Gunny's car #580) was a silent no-op.
+            if (map.GetObjectByCoid(objectCoid) is SpawnPoint spawnPoint)
+            {
+                Logger.WriteLog(LogType.Debug,
+                    $"Activate reaction {Template.COID}: activating spawn point {objectCoid} template slot");
+                spawnPoint.SpawnTemplateSlot();
             }
         }
     }
@@ -659,6 +754,247 @@ public class Reaction : ClonedObjectBase
         return true;
     }
 
+    private bool HandleMarkRepairStation(ClonedObjectBase activator)
+    {
+        // GenericVar1 is a station key (often small), not a map object COID.
+        // Pad pose: linked Objects → nearby graphics → trigger (Y-safe) → activator.
+        var character = GetCharacterFromActivator(activator);
+        if (character == null)
+        {
+            Logger.WriteLog(LogType.Debug, $"MarkRepairStation reaction {Template.COID}: Could not get character from activator");
+            return true;
+        }
+
+        var map = activator.Map ?? character.Map;
+        var mapId = map?.ContinentId ?? character.LastTownId;
+        var stationId = Template.GenericVar1 != 0 ? Template.GenericVar1 : Template.COID;
+
+        // Activator is always non-null from TriggerIfPossible; pose resolve always succeeds.
+        ResolveRepairStationPose(map, activator, out var posePos, out var poseRot, out var poseSource);
+        character.SetLastRepairStation(stationId, mapId, posePos, poseRot);
+
+        Logger.WriteLog(LogType.Network,
+            $"MarkRepairStation reaction {Template.COID}: character {character.ObjectId.Coid} stationId={stationId} mapId={mapId} objects={Template.Objects.Count} pose={posePos} via {poseSource}");
+
+        return true;
+    }
+
+    private void ResolveRepairStationPose(
+        SectorMap map,
+        ClonedObjectBase activator,
+        out Vector3 posePos,
+        out Quaternion poseRot,
+        out string poseSource)
+    {
+        var reactionCoid = ObjectId.Coid != 0 ? ObjectId.Coid : Template.COID;
+        var groundY = activator.Position.Y;
+
+        if (map != null && TryResolveLinkedPadPose(map, out posePos, out poseRot, out var linkedCoid))
+        {
+            posePos = ApplyGroundYSafety(posePos, groundY);
+            poseSource = $"linked-pad:{linkedCoid}";
+            return;
+        }
+
+        var firingTrigger = map != null ? FindTriggerForReaction(map, reactionCoid, activator) : null;
+
+        if (map != null && firingTrigger != null &&
+            TryFindNearbyPadGraphics(map, firingTrigger, out posePos, out poseRot, out var nearbyCoid))
+        {
+            posePos = ApplyGroundYSafety(posePos, groundY);
+            poseSource = $"nearby-pad:{nearbyCoid}";
+            return;
+        }
+
+        if (firingTrigger != null)
+        {
+            posePos = ApplyGroundYSafety(firingTrigger.Position, groundY);
+            poseRot = firingTrigger.Rotation;
+            poseSource = $"trigger:{firingTrigger.ObjectId.Coid}";
+            return;
+        }
+
+        if (Position.X != 0f || Position.Y != 0f || Position.Z != 0f)
+        {
+            posePos = ApplyGroundYSafety(Position, groundY);
+            poseRot = Rotation;
+            poseSource = "reaction";
+            return;
+        }
+
+        posePos = activator.Position;
+        poseRot = activator.Rotation;
+        poseSource = "activator";
+    }
+
+    private bool TryResolveLinkedPadPose(
+        SectorMap map,
+        out Vector3 posePos,
+        out Quaternion poseRot,
+        out long objectCoid)
+    {
+        posePos = default;
+        poseRot = Quaternion.Default;
+        objectCoid = 0;
+
+        foreach (var coid in Template.Objects)
+        {
+            var linked = map.GetObjectByCoid(coid);
+            if (linked != null && linked is not Trigger && linked is not Reaction)
+            {
+                posePos = linked.Position;
+                poseRot = linked.Rotation;
+                objectCoid = coid;
+                return true;
+            }
+
+            if (map.MapData?.Templates != null &&
+                map.MapData.Templates.TryGetValue(coid, out var template) &&
+                template is GraphicsObjectTemplate graphics &&
+                template is not TriggerTemplate &&
+                template is not SpawnPointTemplate)
+            {
+                posePos = graphics.Location.ToVector3();
+                poseRot = graphics.Rotation;
+                objectCoid = coid;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private Trigger FindTriggerForReaction(SectorMap map, long reactionCoid, ClonedObjectBase activator)
+    {
+        Trigger bestInRange = null;
+        Trigger bestAny = null;
+
+        foreach (var trigger in map.Triggers.Values)
+        {
+            if (trigger.Template?.Reactions == null)
+                continue;
+
+            var listsThis = false;
+            foreach (var listed in trigger.Template.Reactions)
+            {
+                if (listed == reactionCoid || listed == Template.COID)
+                {
+                    listsThis = true;
+                    break;
+                }
+            }
+
+            if (!listsThis)
+                continue;
+
+            bestAny ??= trigger;
+
+            var range = trigger.Scale > 0f ? trigger.Scale : 1f;
+            if (activator.Position.DistSq(trigger.Position) <= range * range)
+            {
+                bestInRange = trigger;
+                break;
+            }
+        }
+
+        return bestInRange ?? bestAny;
+    }
+
+    private static bool TryFindNearbyPadGraphics(
+        SectorMap map,
+        Trigger trigger,
+        out Vector3 posePos,
+        out Quaternion poseRot,
+        out long objectCoid)
+    {
+        posePos = default;
+        poseRot = Quaternion.Default;
+        objectCoid = 0;
+
+        var searchRadius = Math.Max(trigger.Scale * 2f, 25f);
+        var searchRadiusSq = searchRadius * searchRadius;
+        var origin = trigger.Position;
+
+        ClonedObjectBase best = null;
+        var bestDistSq = float.MaxValue;
+
+        foreach (var obj in map.Objects.Values)
+        {
+            if (obj is null or Trigger or Reaction or SpawnPoint or Vehicle or Character or Creature)
+                continue;
+
+            var distSq = obj.Position.DistSq(origin);
+            if (distSq > searchRadiusSq)
+                continue;
+
+            var score = distSq;
+            if (obj.Position.Y + 0.5f < origin.Y)
+                score += 1000f;
+
+            if (score < bestDistSq)
+            {
+                bestDistSq = score;
+                best = obj;
+            }
+        }
+
+        if (best == null && map.MapData?.Templates != null)
+        {
+            GraphicsObjectTemplate bestTmpl = null;
+            var bestTmplDistSq = float.MaxValue;
+            long bestTmplCoid = 0;
+
+            foreach (var kvp in map.MapData.Templates)
+            {
+                if (kvp.Value is not GraphicsObjectTemplate graphics)
+                    continue;
+                if (kvp.Value is TriggerTemplate or SpawnPointTemplate)
+                    continue;
+
+                var loc = graphics.Location.ToVector3();
+                var distSq = loc.DistSq(origin);
+                if (distSq > searchRadiusSq)
+                    continue;
+
+                var score = distSq;
+                if (loc.Y + 0.5f < origin.Y)
+                    score += 1000f;
+
+                if (score < bestTmplDistSq)
+                {
+                    bestTmplDistSq = score;
+                    bestTmpl = graphics;
+                    bestTmplCoid = kvp.Key;
+                }
+            }
+
+            if (bestTmpl != null)
+            {
+                posePos = bestTmpl.Location.ToVector3();
+                poseRot = bestTmpl.Rotation;
+                objectCoid = bestTmplCoid;
+                return true;
+            }
+        }
+
+        if (best == null)
+            return false;
+
+        posePos = best.Position;
+        poseRot = best.Rotation;
+        objectCoid = best.ObjectId.Coid;
+        return true;
+    }
+
+    private static Vector3 ApplyGroundYSafety(Vector3 pose, float groundY)
+    {
+        if (pose.Y < groundY - 2f)
+            return new Vector3(pose.X, groundY, pose.Z);
+
+        return pose;
+    }
+
+
     private Character GetCharacterFromActivator(ClonedObjectBase activator)
     {
         // In Auto Assault, players are usually in vehicles, so we need to get the character from the vehicle
@@ -667,65 +1003,35 @@ public class Reaction : ClonedObjectBase
 
     private bool HandleUnlockContObj(ClonedObjectBase activator)
     {
-        // UnlockContObj unlocks mission objectives/containers for the player
-        // GenericVar1 may contain the objective ID to unlock
-        // The client handles the visual unlocking via LogicStateChangePacket
+        // R4: UnlockContObj(GenericVar1 = CONTINENT id) unlocks that continent's zone-exit GATE. Client path
+        // (Ghidra-verified): CVOGCharacter::UnlockContinentObject @0x00531c80 inserts the continent into the
+        // char continent hash -> BuildExitDecals @0x004d1d00 swaps the locked/unlocked exit decal. We wire into
+        // the exploration system (mark unlocked + persist + send the deterministic 0x205B UnlockRegion). The
+        // reaction's own client forward is inert (client AddDefaultReactionPacket is an empty stub).
+        // (GenericVar1 was previously mis-read as an objectiveId + mission lookup — it is a continent id.)
+        var continentId = Template.GenericVar1;
         var character = GetCharacterFromActivator(activator);
-        var objectiveId = Template.GenericVar1;
-
-        // Look up which mission this objective belongs to
-        var mission = Managers.AssetManager.Instance.GetMissionByObjectiveId(objectiveId);
-        if (mission != null)
-        {
-            Logger.WriteLog(LogType.Debug, $"UnlockContObj reaction {Template.COID}: ObjectiveID={objectiveId} belongs to Mission {mission.Id} '{mission.Name}' (Title: {mission.Title})");
-        }
-
-        Logger.WriteLog(LogType.Debug, $"UnlockContObj reaction {Template.COID}: GenericVar1={objectiveId}, GenericVar3={Template.GenericVar3}, Objects={Template.Objects.Count}, ActOnActivator={Template.ActOnActivator}");
+        Logger.WriteLog(LogType.Debug,
+            "UnlockContObj reaction {0}: continent={1} char={2}", Template.COID, continentId, character?.Name);
 
         if (character != null)
-        {
-            Logger.WriteLog(LogType.Debug, $"UnlockContObj reaction {Template.COID}: Unlocking for character {character.Name}");
-            // TODO: Track unlocked objectives per character when mission system is implemented
-        }
+            Managers.ExplorationManager.Instance.UnlockContinent(character, continentId);
 
-        if (Template.Objects.Count > 0)
-        {
-            var map = activator.Map;
-            foreach (var objectCoid in Template.Objects)
-            {
-                var obj = map?.GetObjectByCoid(objectCoid);
-                if (obj != null)
-                {
-                    Logger.WriteLog(LogType.Debug, $"UnlockContObj reaction {Template.COID}: Unlocking object {objectCoid}");
-                }
-                else
-                {
-                    Logger.WriteLog(LogType.Debug, $"UnlockContObj reaction {Template.COID}: Object {objectCoid} is client-side only");
-                }
-            }
-        }
         return true;
     }
 
     private bool HandleRelockContObj(ClonedObjectBase activator)
     {
-        // RelockContObj re-locks previously unlocked objectives/containers
+        // R4: inverse of UnlockContObj — relock the continent's zone-exit gate (client RelockContinentObject
+        // @0x0052a1b0 via 0x205B flag=0) and remove the per-character unlock + its DB row.
+        var continentId = Template.GenericVar1;
         var character = GetCharacterFromActivator(activator);
-
-        Logger.WriteLog(LogType.Debug, $"RelockContObj reaction {Template.COID}: GenericVar1={Template.GenericVar1}, GenericVar3={Template.GenericVar3}");
+        Logger.WriteLog(LogType.Debug,
+            "RelockContObj reaction {0}: continent={1} char={2}", Template.COID, continentId, character?.Name);
 
         if (character != null)
-        {
-            Logger.WriteLog(LogType.Debug, $"RelockContObj reaction {Template.COID}: Relocking for character {character.Name}");
-        }
+            Managers.ExplorationManager.Instance.RelockContinent(character, continentId);
 
-        if (Template.Objects.Count > 0)
-        {
-            foreach (var objectCoid in Template.Objects)
-            {
-                Logger.WriteLog(LogType.Debug, $"RelockContObj reaction {Template.COID}: Relocking object {objectCoid}");
-            }
-        }
         return true;
     }
 

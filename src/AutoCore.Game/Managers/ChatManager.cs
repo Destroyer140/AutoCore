@@ -15,6 +15,20 @@ using AutoCore.Utils.Memory;
 
 public class ChatManager : Singleton<ChatManager>
 {
+    /// <summary>
+    /// Delivers a private message to <paramref name="target"/> when online.
+    /// Returns false when the target is missing or has no <see cref="Character.OwningConnection"/> (SS-04).
+    /// Extracted for unit testing without full chat packet / ObjectManager plumbing.
+    /// </summary>
+    public static bool TryDeliverPrivateMessage(Character target, Action deliver)
+    {
+        if (target?.OwningConnection == null)
+            return false;
+
+        deliver?.Invoke();
+        return true;
+    }
+
     public void HandleChatPacket(TNLConnection connection, BinaryReader reader)
     {
         var packet = new ChatPacket();
@@ -42,7 +56,7 @@ public class ChatManager : Singleton<ChatManager>
                     break;
 
                 connection.SendGamePacket(packet);
-                target.OwningConnection.SendGamePacket(packet);
+                TryDeliverPrivateMessage(target, () => target.OwningConnection.SendGamePacket(packet));
                 break;
 
             default:
@@ -89,6 +103,13 @@ public class ChatManager : Singleton<ChatManager>
         // command sends this, not a partial packet, so setting one field never clobbers the others.
         CharacterLevelPacket StatsPacket() => character.BuildStatsPacket();
 
+        // Resolve a continent id to its DisplayName (R4 continent-unlock test commands).
+        string ContinentName(int id)
+        {
+            var co = AssetManager.Instance.GetContinentObjects().FirstOrDefault(c => c.Id == id);
+            return co != null ? $"'{co.DisplayName}'" : "<unknown continent>";
+        }
+
         switch (parts[0])
         {
             case "/gmhelp":
@@ -98,7 +119,19 @@ public class ChatManager : Singleton<ChatManager>
                     "Cmds: /loot <cbid>, /finditem <name>, /getcbid, /getNearbyCBIDs, /nearby, /maps, /warp <map>, /coords, " +
                     "/kill, /damage <n>, /destroy, /opengate, /destroygate, /xp <n>, /level <n>, /currency, " +
                     "/mana, /tech, /combat, /theory, /perception, /attrpoints, /skillpoints, /research, " +
-                    "/allstats [n], /boost, /conetest, /unequip [x y], /paddump";
+                    "/allstats [n], /boost, /conetest, /unequip [x y], /paddump, /sd <type> <amount>, /pools, /setpool <pool> <n>, " +
+                    "/contstate, /contunlock <id>, /contrelock <id>, /missionguard <missionId> <npcCbid>, " +
+                    "/finalexamcar on|off";
+                break;
+
+            case "/finalexamcar":
+                // Runtime toggle for the map-707 Final Exam (3037) template-vehicle car spawn (Gunny's car #580).
+                // Default OFF (crash-prone new spawn subsystem, per v265 precedent); flip ON to live-test.
+                if (parts.Length >= 2 && (parts[1] == "on" || parts[1] == "off"))
+                    Mission.Map707FinalExam.Enabled = parts[1] == "on";
+                respPacket.Message =
+                    $"Final Exam template-car spawn: {(Mission.Map707FinalExam.Enabled ? "ON" : "OFF")}. " +
+                    "Usage: /finalexamcar on|off (then accept Final Exam + drive up to Gunny).";
                 break;
 
             case "/loot":
@@ -545,6 +578,105 @@ public class ChatManager : Singleton<ChatManager>
                 }
                 break;
 
+            case "/sd":
+            case "/selfdamage":
+            {
+                // Self-damage TEST tool: apply <amount> of <type> to YOUR OWN vehicle, routed through the
+                // same per-type armor/resistance mitigation as weapon fire (NOT a raw HP subtract). Lets us
+                // measure resist buffs, resistance modules, and (later) the Commando +defense / power
+                // last-stand against a known input. Damage order (client): armor/resist -> shield -> power
+                // last-stand -> HP; only the resist->HP stages exist server-side today.
+                if (character?.CurrentVehicle == null)
+                {
+                    respPacket.Message = "You are not in a vehicle!";
+                    break;
+                }
+                if (parts.Length < 3)
+                {
+                    respPacket.Message = "Usage: /sd <type> <amount>  — type = physical|fire|ice|corrosion|spirit|energy (or 0-5). Routes through your resistances into HP.";
+                    break;
+                }
+                var sdType = ParseDamageType(parts[1]);
+                if (sdType < 0)
+                {
+                    respPacket.Message = $"Unknown damage type '{parts[1]}'. Use physical/fire/ice/corrosion/spirit/energy (or 0-5).";
+                    break;
+                }
+                if (!int.TryParse(parts[2], out var sdAmount) || sdAmount <= 0)
+                {
+                    respPacket.Message = "Amount must be a positive integer.";
+                    break;
+                }
+
+                var sdVeh = character.CurrentVehicle;
+                var sdResistArr = sdVeh.Armor?.CloneBaseArmor?.ArmorSpecific?.Resistances?.Damage;
+                var sdResistVal = (sdResistArr != null && sdType < sdResistArr.Length) ? sdResistArr[sdType] : (short)0;
+                var sdShieldBefore = sdVeh.Shield;
+                var sdHpBefore = sdVeh.GetCurrentHP();
+                var sdHpMax = sdVeh.GetMaximumHP();
+
+                // Route through the SAME mitigation as weapon fire. Theory=0 => raw resistance (no penetration),
+                // so /sd shows the target's unmodified per-type mitigation. TakeDamage then soaks shield -> HP.
+                var sdMitigated = Combat.DamageCalculator.ComputeFixed(sdVeh, sdAmount, sdType, new System.Random());
+
+                // Safety clamp (no self-death flow yet): allow depleting shield + bringing HP to 1, no further.
+                var sdToApply = System.Math.Min(sdMitigated, sdShieldBefore + System.Math.Max(0, sdHpBefore - 1));
+                var sdApplied = sdToApply > 0 ? sdVeh.TakeDamage(sdToApply) : 0; // shield soaks first, then HP
+                var sdShieldAfter = sdVeh.Shield;
+                var sdHpAfter = sdVeh.GetCurrentHP();
+
+                if (sdApplied > 0)
+                {
+                    try
+                    {
+                        connection.SendGamePacket(new DamagePacket
+                        {
+                            Attacker = sdVeh.ObjectId,
+                            Target = sdVeh.ObjectId,
+                            Damage = (short)System.Math.Clamp(sdApplied, 1, (int)short.MaxValue)
+                        }, skipOpcode: true);
+                    }
+                    catch { }
+                }
+
+                respPacket.Message =
+                    $"/sd {DamageTypeName(sdType)} {sdAmount} -> {sdMitigated} after resist (resist[{sdType}]={sdResistVal}) -> shield {sdShieldBefore}->{sdShieldAfter}/{sdVeh.MaxShield}, HP {sdHpBefore}->{sdHpAfter}/{sdHpMax}"
+                    + (sdMitigated > sdToApply ? $"  [clamped {sdMitigated - sdToApply}: kept HP>=1]" : "");
+                break;
+            }
+
+            case "/pools":
+            {
+                var pv = character?.CurrentVehicle;
+                if (pv == null) { respPacket.Message = "You are not in a vehicle!"; break; }
+                respPacket.Message = $"Pools: HP {pv.GetCurrentHP()}/{pv.GetMaximumHP()}, Shield {pv.Shield}/{pv.MaxShield}, Power {pv.Power}/{pv.MaxPower}, Heat {pv.Heat}/{pv.MaxHeat}";
+                break;
+            }
+
+            case "/setpool":
+            {
+                // Test helper: set a pool's current value (e.g. `/setpool power 5` to watch it regen).
+                var spv = character?.CurrentVehicle;
+                if (spv == null) { respPacket.Message = "You are not in a vehicle!"; break; }
+                if (parts.Length < 3 || !int.TryParse(parts[2], out var spVal) || spVal < 0)
+                {
+                    respPacket.Message = "Usage: /setpool <shield|power|heat> <value>";
+                    break;
+                }
+                var spOk = true;
+                switch (parts[1].ToLowerInvariant())
+                {
+                    case "shield": spv.SetShield(spVal); break;
+                    case "power": spv.SetPower(spVal); break;
+                    case "heat": spv.SetHeat(spVal); break;
+                    default: spOk = false; break;
+                }
+                respPacket.Message = spOk
+                    ? $"Pools: HP {spv.GetCurrentHP()}/{spv.GetMaximumHP()}, Shield {spv.Shield}/{spv.MaxShield}, Power {spv.Power}/{spv.MaxPower}, Heat {spv.Heat}/{spv.MaxHeat}"
+                    : "Pool must be shield/power/heat.";
+                break;
+            }
+
             case "/xp":
             case "/experience":
                 if (parts.Length < 2)
@@ -986,6 +1118,105 @@ public class ChatManager : Singleton<ChatManager>
                 respPacket.Message = "Sent DestroyObject for door 5735 + physics 16305. Watch the gate.";
                 break;
 
+            // ---- R4 continent-object unlock/relock test harness (deterministic, isolates R4 from mission flow) ----
+            case "/contstate":
+            {
+                if (character == null)
+                {
+                    respPacket.Message = "No character loaded.";
+                    break;
+                }
+
+                var snapshot = character.GetExplorationSnapshot();
+                if (snapshot.Count == 0)
+                {
+                    respPacket.Message = "No continents unlocked (exploration dict empty).";
+                    break;
+                }
+
+                var sb = new System.Text.StringBuilder("Unlocked continents (id -> exploredBits):\n");
+                foreach (var kv in snapshot.OrderBy(k => k.Key))
+                    sb.Append($"  {kv.Key} {ContinentName(kv.Key)} bits=0x{kv.Value:X}\n");
+                respPacket.Message = sb.ToString().TrimEnd();
+                break;
+            }
+
+            case "/contunlock":
+            {
+                if (character == null)
+                {
+                    respPacket.Message = "No character loaded.";
+                    break;
+                }
+                if (parts.Length < 2 || !int.TryParse(parts[1], out var unlockId))
+                {
+                    respPacket.Message = "Usage: /contunlock <continentId>  (e.g. /contunlock 693 = The Hestia Back Range)";
+                    break;
+                }
+
+                // Fire the exact server path an UnlockContObj reaction takes (ExplorationManager.UnlockContinent):
+                // marks the continent unlocked, persists it, and sends 0x205B UnlockRegion flag=1 -> the client
+                // flips the zone-exit gate decal to passable. Deterministic, no reaction/mission needed.
+                ExplorationManager.Instance.UnlockContinent(character, unlockId);
+                CoordsLogger.Log($"CONTUNLOCK: continent={unlockId} char={character.Name}");
+                respPacket.Message = $"Unlocked continent {unlockId} {ContinentName(unlockId)}. Watch the zone-exit gate; /contstate to confirm.";
+                break;
+            }
+
+            case "/contrelock":
+            {
+                if (character == null)
+                {
+                    respPacket.Message = "No character loaded.";
+                    break;
+                }
+                if (parts.Length < 2 || !int.TryParse(parts[1], out var relockId))
+                {
+                    respPacket.Message = "Usage: /contrelock <continentId>  (e.g. /contrelock 693)";
+                    break;
+                }
+
+                // Fire the RelockContObj server path: removes the unlock, sends 0x205B flag=0 (client re-locks the
+                // gate), and deletes the persisted character_exploration row.
+                ExplorationManager.Instance.RelockContinent(character, relockId);
+                CoordsLogger.Log($"CONTRELOCK: continent={relockId} char={character.Name}");
+                // NOTE: the retail client's RelockContinentObject skips the exit-decal rebuild on the remove
+                // branch, so the gate mesh may NOT visibly re-close until you re-zone. /contstate + the deleted
+                // char_exploration DB row are the source of truth here, not the on-screen gate.
+                respPacket.Message = $"Relocked continent {relockId} {ContinentName(relockId)}. State cleared + DB row deleted. Confirm with /contstate (gate mesh may not visibly re-close until you re-zone).";
+                break;
+            }
+
+            // R5 diagnostic: show the mission-accept NPC-giver guard decision for a (mission, npc) pair.
+            case "/missionguard":
+            {
+                if (parts.Length < 3 || !int.TryParse(parts[1], out var mgMission) || !int.TryParse(parts[2], out var mgNpc))
+                {
+                    respPacket.Message = "Usage: /missionguard <missionId> <npcCbid>  (e.g. /missionguard 3035 12447 = accept Red Tape as if talking to Gunny)";
+                    break;
+                }
+
+                var mgM = AssetManager.Instance.GetMission(mgMission);
+                if (mgM == null)
+                {
+                    respPacket.Message = $"Mission {mgMission} not found.";
+                    break;
+                }
+
+                var giverCbid = mgM.NPC;
+                string CbName(int cbid) => cbid <= 0 ? "(none)" : (AssetManager.Instance.GetCloneBase(cbid)?.CloneBaseSpecific.ShortDesc ?? "?");
+                var allowed = NpcInteractHandler.IsMissionGrantAllowedForNpc(giverCbid, mgNpc);
+                var reason = mgNpc <= 0 ? "npc unresolved -> continent guard governs"
+                    : giverCbid <= 0 ? "mission has no specific giver (auto/no-giver)"
+                    : giverCbid == mgNpc ? "giver matches the npc"
+                    : "WRONG GIVER -> refused";
+                respPacket.Message =
+                    $"Mission {mgMission} '{mgM.Title}' (cont {mgM.Continent}) giver=cbid {giverCbid} '{CbName(giverCbid)}'. " +
+                    $"Accept from npc cbid {mgNpc} '{CbName(mgNpc)}': {(allowed ? "ALLOWED" : "REFUSED")} ({reason}). " +
+                    $"[note: the live accept path ALSO applies the continent guard]";
+                break;
+            }
+
             case "/nearby":
             {
                 if (character?.CurrentVehicle == null || character.Map == null)
@@ -1092,4 +1323,24 @@ public class ChatManager : Singleton<ChatManager>
 
         connection.SendGamePacket(respPacket);
     }
+
+    private static readonly string[] DamageTypeNames = { "physical", "fire", "ice", "corrosion", "spirit", "energy" };
+
+    /// <summary>Parse a damage-type token (name or 0-5 index) to a channel index 0..5, or -1 if unknown.</summary>
+    private static int ParseDamageType(string s)
+    {
+        if (int.TryParse(s, out var idx)) return (idx >= 0 && idx <= 5) ? idx : -1;
+        return s.ToLowerInvariant() switch
+        {
+            "physical" or "phys" or "p" => 0,
+            "fire" or "f" => 1,
+            "ice" or "i" => 2,
+            "corrosion" or "corrosive" or "corr" or "c" => 3,
+            "spirit" or "s" => 4,
+            "energy" or "e" => 5,
+            _ => -1,
+        };
+    }
+
+    private static string DamageTypeName(int i) => (i >= 0 && i < DamageTypeNames.Length) ? DamageTypeNames[i] : $"type{i}";
 }

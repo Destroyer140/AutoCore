@@ -1,6 +1,5 @@
 namespace AutoCore.Game.TNL;
 
-using System.Text.Json;
 using System.Linq;
 using AutoCore.Database.Char;
 using AutoCore.Game.Entities;
@@ -96,6 +95,11 @@ public partial class TNLConnection
         character.CreateGhost();
         character.CurrentVehicle.CreateGhost();
 
+        // Recompute HP + shield/power/heat pools now that the ghost EXISTS, so the first ghost update carries the
+        // real pool values. During vehicle load the ghost was still null, so the pool-mask flags did nothing —
+        // which is why power/shield sat on a client placeholder until a manual re-equip.
+        character.CurrentVehicle.ComputeAndSetMaxHitPoints();
+
         SetScopeObject(character.Ghost);
 
         // Avoid ghosting player's own character to themselves to prevent duplicate client-side character objects and unequip crashes.
@@ -140,7 +144,21 @@ public partial class TNLConnection
             SendGamePacket(vehiclePacket);
             SendGamePacket(charPacket);
 
-            // Push the persisted stat block so attributes/currency/xp/mana show on login (not defaults).
+            // CreateCharacterExtended hash-inserts continents WITHOUT a per-bit UI notify, so the world-map
+            // fog is not refreshed until a post-login UnlockRegion. SyncExplorationAfterLogin re-pushes every
+            // known continent via the double-UnlockRegion the client requires (login fog restore).
+            ExplorationManager.Instance.SyncExplorationAfterLogin(character);
+
+            // Push the persisted stat block. This CharacterLevelPacket (0x2017) is now AUTHORITATIVE for the
+            // POWER pool on login: the client's DecodeLevelPacket @0x531e90 writes char+0x12c (power current) AND
+            // char+0x12e (power max) DIRECTLY from its mana fields (wire +0x34/+0x36), unclamped and with no
+            // seat/powerplant/stats-char gate. BuildStatsPacket now sources those from the live vehicle pool
+            // (Power=MaxPower=33 at spawn), so this single packet lands correct power (33/33) on the FIRST login —
+            // deterministically, with no dependence on ghost-mask timing or the client's local max recompute.
+            // This is why the v275 powerplant unequip/equip "dance" (which only fixed the MAX, never the current,
+            // and played a "powerplant fitted" SFX every login) is REMOVED. (The combat heat MAX veh+0x244 is
+            // still client-recomputed when the driver is seated; the stats packet doesn't carry it, but the
+            // server-side overheat gate in TryFireSlot uses the correct server MaxHeat regardless.)
             if (character.Stats != null)
                 SendGamePacket(character.BuildStatsPacket());
 
@@ -210,83 +228,68 @@ public partial class TNLConnection
     {
         var packet = new StuntCompletePacket();
         packet.Read(reader);
-        LogStuntGateCoordinateProbe(packet);
     }
 
-    private void HandleUpdateFirstTimeFlagsRequest(BinaryReader reader)
+    /// <summary>
+    /// Restarts TNL ghosting after a map change and re-scopes + re-creates the local character/vehicle so the
+    /// client receives object ghosts on the new map. ResetGhosting tears down all ghosts and leaves Ghosting/
+    /// Scoping OFF; without this follow-up the client never re-receives ghosts (global map NPCs — MapNpcIdentity
+    /// high-range COIDs — stay invisible) and in-flight ghost teardown can crash the client at GhostCreature
+    /// apply 0x005D262A.
+    /// </summary>
+    public void ReestablishGhostingAfterMapTransfer(Character character, bool sendCreatePackets = true)
     {
-        // #region agent log
-        try { var logData = new { location = "TNLConnection.Sector.cs:123", message = "HandleUpdateFirstTimeFlagsRequest entry", data = new { accountId = Account?.Id, hasAccount = Account != null }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "A" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-        // #endregion
+        EnsureGhostsAndScopeAfterMapTransfer(character);
 
-        var packet = new UpdateFirstTimeFlagsRequestPacket();
-        packet.Read(reader);
+        // Client deleted its local ghosts on rpcEndGhosting; global entities need create packets again after
+        // MapInfo so ghost assignment can find the player/vehicle.
+        if (sendCreatePackets)
+            SendLocalPlayerCreatePackets(character);
+    }
 
-        // #region agent log
-        try { var logData = new { location = "TNLConnection.Sector.cs:129", message = "Packet read complete", data = new { FirstFlags1 = packet.FirstFlags1, FirstFlags2 = packet.FirstFlags2, FirstFlags3 = packet.FirstFlags3, FirstFlags4 = packet.FirstFlags4 }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "B" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-        // #endregion
+    /// <summary>
+    /// Creates/reuses character+vehicle ghosts, restarts ghosting, and re-scopes them. Separated from the
+    /// create-packet send so ghosting restart can be regression-tested.
+    /// NOTE: this fork keeps the player char+vehicle GLOBAL (no ObjectLocalScopeAlways) to avoid the duplicate
+    /// client-side ghost — mirrors HandleTransferFromGlobalStage3Packet's scoping decision.
+    /// </summary>
+    public void EnsureGhostsAndScopeAfterMapTransfer(Character character)
+    {
+        if (character == null)
+            throw new ArgumentNullException(nameof(character));
 
-        if (Account == null)
-        {
-            // #region agent log
-            try { var logData = new { location = "TNLConnection.Sector.cs:135", message = "Account is null, cannot save", data = new { }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "D" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-            // #endregion
-            Logger.WriteLog(LogType.Error, "HandleUpdateFirstTimeFlagsRequest: Account is null");
-            return;
-        }
+        if (character.CurrentVehicle == null)
+            throw new InvalidOperationException("Cannot re-establish ghosting without a current vehicle.");
 
-        // #region agent log
-        try { var logData = new { location = "TNLConnection.Sector.cs:142", message = "Before DB update", data = new { accountId = Account.Id, currentFlags1 = Account.FirstFlags1, currentFlags2 = Account.FirstFlags2, currentFlags3 = Account.FirstFlags3, currentFlags4 = Account.FirstFlags4 }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "C" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-        // #endregion
+        // Ensure NetObjects exist (no-op if already created before the transfer).
+        character.CreateGhost();
+        character.CurrentVehicle.CreateGhost();
 
-        using var context = new CharContext();
-        var account = context.Accounts.FirstOrDefault(a => a.Id == Account.Id);
-        
-        if (account == null)
-        {
-            // #region agent log
-            try { var logData = new { location = "TNLConnection.Sector.cs:150", message = "Account not found in DB", data = new { accountId = Account.Id }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "E" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-            // #endregion
-            Logger.WriteLog(LogType.Error, $"HandleUpdateFirstTimeFlagsRequest: Account {Account.Id} not found in database");
-            return;
-        }
+        // ResetGhosting always clears Ghosting and Scoping; restart the full sequence.
+        ActivateGhosting();
+        SetScopeObject(character.Ghost);
+    }
 
-        account.FirstFlags1 = packet.FirstFlags1;
-        account.FirstFlags2 = packet.FirstFlags2;
-        account.FirstFlags3 = packet.FirstFlags3;
-        account.FirstFlags4 = packet.FirstFlags4;
+    /// <summary>
+    /// Builds and sends the local player's create packets (vehicle first, both GLOBAL-scoped so the char/vehicle
+    /// applicators can resolve each other), then pushes exploration fog. Mirrors the Stage3 login create-packet
+    /// path so map-transfer re-ghosting stays consistent with initial spawn.
+    /// </summary>
+    private void SendLocalPlayerCreatePackets(Character character)
+    {
+        var charPacket = new CreateCharacterExtendedPacket();
+        var vehiclePacket = new CreateVehicleExtendedPacket();
 
-        // #region agent log
-        try { var logData = new { location = "TNLConnection.Sector.cs:161", message = "Before SaveChanges", data = new { accountId = account.Id, newFlags1 = account.FirstFlags1, newFlags2 = account.FirstFlags2, newFlags3 = account.FirstFlags3, newFlags4 = account.FirstFlags4 }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "C" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-        // #endregion
+        character.WriteToPacket(charPacket);
+        character.CurrentVehicle.WriteToPacket(vehiclePacket);
 
-        try
-        {
-            context.SaveChanges();
-            
-            // #region agent log
-            try { var logData = new { location = "TNLConnection.Sector.cs:168", message = "SaveChanges succeeded", data = new { accountId = account.Id }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "C" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-            // #endregion
+        charPacket.ObjectId = new TFID(character.ObjectId.Coid, true);
+        vehiclePacket.ObjectId = new TFID(character.CurrentVehicle.ObjectId.Coid, true);
 
-            // Update the in-memory Account object
-            Account.FirstFlags1 = account.FirstFlags1;
-            Account.FirstFlags2 = account.FirstFlags2;
-            Account.FirstFlags3 = account.FirstFlags3;
-            Account.FirstFlags4 = account.FirstFlags4;
+        SendGamePacket(vehiclePacket);
+        SendGamePacket(charPacket);
 
-            // #region agent log
-            try { var logData = new { location = "TNLConnection.Sector.cs:177", message = "After SaveChanges and memory update", data = new { accountId = Account.Id, savedFlags1 = Account.FirstFlags1, savedFlags2 = Account.FirstFlags2, savedFlags3 = Account.FirstFlags3, savedFlags4 = Account.FirstFlags4 }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "C" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-            // #endregion
-
-            Logger.WriteLog(LogType.Network, $"HandleUpdateFirstTimeFlagsRequest: Successfully updated FirstTimeFlags for account {Account.Id}");
-        }
-        catch (Exception ex)
-        {
-            // #region agent log
-            try { var logData = new { location = "TNLConnection.Sector.cs:185", message = "SaveChanges exception", data = new { accountId = account.Id, error = ex.Message, stackTrace = ex.StackTrace }, timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sessionId = "debug-session", runId = "run1", hypothesisId = "C" }; File.AppendAllText(@"c:\Users\josh\Documents\GitHub\AutoCore\.cursor\debug.log", System.Text.Json.JsonSerializer.Serialize(logData) + "\n"); } catch { }
-            // #endregion
-            Logger.WriteLog(LogType.Error, $"HandleUpdateFirstTimeFlagsRequest: Exception saving to database: {ex.Message}");
-        }
+        ExplorationManager.Instance.SyncExplorationAfterLogin(character);
     }
 
     private void HandleUseObjectPacket(BinaryReader reader)

@@ -13,27 +13,65 @@ using AutoCore.Utils;
 
 public static class NpcInteractHandler
 {
-    private const int TutorialMissionId = 554;
-    private const int TutorialTurnInObjectiveId = 714;
-    private const int TutorialFollowUpMissionId = 3032;
-    private const int RogersNpcCbid = 2477;
-    private static readonly Dictionary<int, int> ImplicitMissionPrereqs = new()
-    {
-        [TutorialFollowUpMissionId] = TutorialMissionId,
-    };
-
-    private static readonly Dictionary<int, int> TutorialFollowUpMissions = new()
-    {
-        [TutorialMissionId] = TutorialFollowUpMissionId,
-    };
+    // R7 Stage 0: tutorial mission ids + chain now live in the single-source-of-truth TutorialMissionProfile
+    // (was duplicated here and in TNLConnection.Missions). Dead const RogersNpcCbid (2477) removed.
 
     private static Dictionary<int, List<int>> _missionsByNpc;
     private static readonly object IndexLock = new();
 
-    // Client click-interact caps mouse-click range at DAT_00aaa6fc (25.0f); the 'X' hotkey path can
-    // fire UseObject without that check (RE: data/re_knowledge_base.md 2026-07-05 "objective use may
-    // fire from 90m+"). Server-side gate: 25f click range + 5f network/latency tolerance.
-    private const float MaxInteractDistance = 30f;
+    // R6 interact-range gate (RE-VERIFIED: data/re_reports/dat_25f_usecases.md + r6_pressx_range_correction.md).
+    // The AUTHENTIC object-interaction range is the "Press X to interact" prompt scan = 15.0 units
+    // (UpdateContextSensitiveAction @0x9210e0 -> UseMissionObject @0x930d70). The 25.0 constant (DAT_00aaa6fc) is
+    // NOT an interact range: across all 25 of its xrefs it is a GENERIC CATCH-ALL proximity number — dominantly the
+    // mouse cursor SELECT/pick reach (SetHardTarget, no packet), plus the NPC/vendor dialog "walk-away" auto-close
+    // leash, patrol AutoCompleteDistance, culling/camera/options defaults, even a creature turn-RATE; it gates a real
+    // use exactly once, and only for a generic non-objective click.
+    //
+    // POLICY: mouse-click and Press-X interactions are in LOCKSTEP — one uniform interact range, no arbitrary split.
+    // The client's interact FUNCTION (FindInteractionObject @0x9197a0) is a clean DistSq < 15^2 check with NO leeway
+    // constant and NO bounding radius — BUT it measures the PLAYER from vtable+0x1a0, a point offset FORWARD of the
+    // vehicle center (car geometry). So its effective threshold from the vehicle center slides with heading: ~15
+    // sideways up to ~18 nose-on (live-measured toast fade 16.6..17.9 at different angles). A flat server constant
+    // can't match an angle-dependent client. FIX: keep the honest 15 and instead measure from the SAME forward
+    // car-point the client uses (vehicle center + forward * VehicleForwardMeasureOffset). Forward reuses the
+    // battle-tested cone-fire convention (rotated local +Z; see Vehicle.AcquireFireTargets), so server & client agree
+    // at EVERY heading. The offset magnitude is a live-tunable estimate (~3, from the nose-on ~17.9 observation).
+    internal const float ClientPressXInteractRange = 15f;    // literal client interact constant (FindInteractionObject 15^2)
+    internal const float ClientCursorSelectReach = 25f;      // DAT_00aaa6fc: generic proximity catch-all, NOT interact
+    internal const float VehicleForwardMeasureOffset = 3f;   // client measures ~3 units forward of vehicle center; tune
+                                                             // if nose-on still mismatches (raise) or sideways rejects (lower)
+    internal const float MaxInteractDistance = ClientPressXInteractRange; // 15, measured from the car-forward point below
+
+    /// <summary>
+    /// R6: the point to measure interaction distance FROM. The client's Press-X scan measures from a point offset
+    /// FORWARD of the vehicle center (car geometry, vtable+0x1a0), not the center — so to agree with the client at
+    /// every heading the server measures from vehicle center + forward * <see cref="VehicleForwardMeasureOffset"/>.
+    /// Forward is the vehicle's ground-plane facing from its live rotation, using the SAME convention as the
+    /// front-cone fire (Vehicle.AcquireFireTargets: rotated local +Z axis). Falls back to the raw position when there
+    /// is no vehicle or a degenerate/near-vertical facing.
+    /// </summary>
+    internal static Vector3 GetInteractMeasurePoint(Character character)
+    {
+        var vehicle = character.CurrentVehicle;
+        var basePos = vehicle?.Position ?? character.Position;
+        if (vehicle == null)
+            return basePos;
+
+        var rot = vehicle.Rotation;
+        // Vehicle forward in the XZ ground plane = rotated local +Z axis (identical to Vehicle.AcquireFireTargets).
+        float fx = 2f * (rot.X * rot.Z + rot.W * rot.Y);
+        float fz = 1f - 2f * (rot.X * rot.X + rot.Y * rot.Y);
+        float len = (float)System.Math.Sqrt(fx * fx + fz * fz);
+        if (len < 1e-4f)
+            return basePos;
+
+        fx /= len;
+        fz /= len;
+        return new Vector3(
+            basePos.X + fx * VehicleForwardMeasureOffset,
+            basePos.Y,
+            basePos.Z + fz * VehicleForwardMeasureOffset);
+    }
 
     public static void HandleUseObject(TNLConnection conn, UseObjectPacket packet)
     {
@@ -41,33 +79,41 @@ public static class NpcInteractHandler
         if (character?.Map == null)
             return;
 
-        var targetCoid = ResolveTargetCoid(packet);
+        // The 0x2072 target IS the used object's own coid (UseObjectPacket now parses the real client wire).
+        // The old ResolveTargetCoid useType-fallback hack is gone — it only worked pre-v278 because local
+        // objects put Global=0 in the byte the misaligned parse read as Target.Coid.
+        var targetCoid = packet.Target.Coid;
         Logger.WriteLog(LogType.Debug,
-            "UseObject: char={0} useType={1} target={2} resolvedCoid={3}",
+            "UseObject: char={0} target={1} objectiveId={2} resolvedCoid={3}",
             character.Name,
-            packet.UseType,
             packet.Target,
+            packet.ObjectiveId,
             targetCoid);
 
         if (targetCoid > 0)
         {
+            // Proximity gate: measure from the same forward car-point the client uses (GetInteractMeasurePoint), so
+            // the server's 15^2 check agrees with the client's "Press X to interact" prompt at every heading. One
+            // uniform gate for X and mouse alike. NOTE: the logged dist is now from the car-front, not the center.
             var targetObj = character.Map.GetObjectByCoid(targetCoid);
-            var playerPos = character.CurrentVehicle?.Position ?? character.Position;
-            if (targetObj != null && playerPos.DistSq(targetObj.Position) > MaxInteractDistance * MaxInteractDistance)
+            var measurePos = GetInteractMeasurePoint(character);
+            if (targetObj != null && measurePos.DistSq(targetObj.Position) > MaxInteractDistance * MaxInteractDistance)
             {
                 Logger.WriteLog(LogType.Debug,
-                    "UseObject: rejected - char={0} target={1} out of range (dist={2:F1})",
+                    "UseObject: rejected - char={0} target={1} out of range (dist={2:F1} max={3} from car-front)",
                     character.Name,
                     targetCoid,
-                    System.Math.Sqrt(playerPos.DistSq(targetObj.Position)));
+                    System.Math.Sqrt(measurePos.DistSq(targetObj.Position)),
+                    MaxInteractDistance);
                 return;
             }
         }
 
         // "useitem" objective: pressing X on a targeted world object (e.g. mission 3035's compressor
         // 9301) completes the active use-item objective. Handle before the NPC path since the object
-        // isn't an NPC.
-        if (TryCompleteUseItemObjective(conn, character, targetCoid))
+        // isn't an NPC. R8: pass the client's matched objective id (packet.ObjectiveId, +0x18) so a target
+        // shared across multiple active missions completes the objective the client actually resolved.
+        if (TryCompleteUseItemObjective(conn, character, targetCoid, packet.ObjectiveId))
             return;
 
         var npc = FindNpcByCoid(character.Map, targetCoid);
@@ -123,7 +169,7 @@ public static class NpcInteractHandler
         var npcCbid = npc?.CBID ?? 0;
 
         // Dual-entry 0x206D (v40/v48) shows a Biomek + New Dawn picker; Accept on 714 pollutes the journal.
-        if (packet.MissionId == TutorialTurnInObjectiveId && packet.Accepted)
+        if (packet.MissionId == TutorialMissionProfile.ResolveStarterTurnInObjectiveId() && packet.Accepted)
         {
             conn.ScrubRetailMission714FromClient("biomek-picker-accept");
             MissionSyncLogger.Log(
@@ -148,7 +194,7 @@ public static class NpcInteractHandler
         }
 
         // Objective id 714 collides with retail mission 714 — never grant Bastions II from dialog echo.
-        if (packet.MissionId == TutorialTurnInObjectiveId)
+        if (packet.MissionId == TutorialMissionProfile.ResolveStarterTurnInObjectiveId())
         {
             MissionSyncLogger.Log(
                 "NpcInteract: ignoring 0x206E mission=714 (tutorial objective id, not a grantable mission)");
@@ -165,6 +211,20 @@ public static class NpcInteractHandler
             return;
         }
 
+        // R5: only grant a mission the NPC being talked to actually gives. CanOfferMission already scoped by
+        // continent; this refuses a continent-valid mission whose giver is a DIFFERENT resolved NPC (so talking
+        // to NPC A can't grant NPC B's mission). No-giver missions and an unresolved NPC fall through.
+        var acceptGiverCbid = AssetManager.Instance.GetMission(packet.MissionId)?.NPC ?? 0;
+        if (!IsMissionGrantAllowedForNpc(acceptGiverCbid, npcCbid))
+        {
+            MissionSyncLogger.Log(
+                "MissionDialogResponse: mission {0} (giver cbid {1}) not given by npc {2} - refusing grant",
+                packet.MissionId,
+                acceptGiverCbid,
+                npcCbid);
+            return;
+        }
+
         GrantMission(conn, character, packet.MissionId);
     }
 
@@ -174,29 +234,17 @@ public static class NpcInteractHandler
     private static IReadOnlyList<int> BuildNpcMissionDialogPacketIds(int missionId) =>
         [missionId];
 
-    private static long ResolveTargetCoid(UseObjectPacket packet)
-    {
-        if (packet.Target.Coid > 0)
-            return packet.Target.Coid;
-
-        // Retail client sends target object coid in the useType field (see log-auth: useType=18098 = Rogers coid).
-        if (packet.UseType > 0)
-            return packet.UseType;
-
-        return packet.Target.Coid;
-    }
-
     private static List<int> ResolveDialogResponseMissions(Character character, int packetMissionId, int npcCbid)
     {
         // Client echoes objective id 714 on turn-in OK (accepted=false). Only remap when the player
         // actually has a deliver turn-in here — never treat as retail mission 714 ("Bastions II").
-        if (packetMissionId == TutorialTurnInObjectiveId)
+        if (packetMissionId == TutorialMissionProfile.ResolveStarterTurnInObjectiveId())
         {
             var hasTurnIn = character.CurrentQuests.Any(q =>
-                q.MissionId == TutorialMissionId && HasDeliverTurnIn(q, npcCbid));
+                q.MissionId == TutorialMissionProfile.StarterMissionId && HasDeliverTurnIn(q, npcCbid));
 
             if (hasTurnIn)
-                packetMissionId = TutorialMissionId;
+                packetMissionId = TutorialMissionProfile.StarterMissionId;
             else
                 return [];
         }
@@ -270,6 +318,18 @@ public static class NpcInteractHandler
     }
 
     /// <summary>
+    /// R5 accept guard: a client may only accept a mission from the NPC that actually GIVES it. This runs in
+    /// addition to the continent guard in <see cref="CanOfferMission"/> (which is load-bearing — 21 giver CBIDs
+    /// are reused across continents). Returns true (grant allowed) when the mission has no specific giver
+    /// (<paramref name="missionGiverCbid"/> &lt;= 0, e.g. auto-granted tutorial missions) or the NPC could not be
+    /// resolved (<paramref name="talkingToCbid"/> &lt;= 0 — the continent guard alone then governs); otherwise the
+    /// giver must equal the NPC being talked to. NOTE: region-level scoping is NOT possible — region is not tracked
+    /// at runtime (SectorMap sends RegionId = -1), so npc+continent is the tightest feasible bind.
+    /// </summary>
+    internal static bool IsMissionGrantAllowedForNpc(int missionGiverCbid, int talkingToCbid)
+        => talkingToCbid <= 0 || missionGiverCbid <= 0 || missionGiverCbid == talkingToCbid;
+
+    /// <summary>
     /// Credits an active Kill objective when the player destroys a matching object (matched by CBID),
     /// advancing/completing the objective via the standard objective-state path.
     /// Returns true if a kill was credited — the caller should then destroy the object.
@@ -327,10 +387,15 @@ public static class NpcInteractHandler
             if (!mission.Objectives.TryGetValue(seq, out var objective))
                 continue;
 
+            // A TargetIsTemplateVehicle kill (e.g. Final Exam 5422 kills template #580) keys on the vehicle's
+            // TEMPLATE index (stamped at Vehicle.TemplateId / client vehicle+0x14c), NOT its chassis CBID. Only a
+            // template-spawned vehicle has TemplateId > 0, so this can't false-match a normal target.
+            var templateId = (target as Vehicle)?.TemplateId ?? -1;
+
             ObjectiveRequirementKill kill = null;
             foreach (var k in objective.Requirements.OfType<ObjectiveRequirementKill>())
             {
-                if (k.TargetCBID > 0 && k.TargetCBID == targetCbid)
+                if (k.TargetCBID > 0 && (k.TargetCBID == targetCbid || (templateId > 0 && k.TargetCBID == templateId)))
                 {
                     kill = k;
                     break;
@@ -488,7 +553,7 @@ public static class NpcInteractHandler
         SendMissionCompletion(conn, character, quest);
         character.CurrentQuests.Remove(quest);
 
-        if (missionId == TutorialMissionId)
+        if (missionId == TutorialMissionProfile.StarterMissionId)
             character.TutorialGiveMissionDispatched = true;
 
         var followUps = GetFollowUpOffers(character, npcCbid, missionId);
@@ -588,57 +653,108 @@ public static class NpcInteractHandler
     /// If the requirement has ProgressTime > 0, this starts a server-tracked channel (opcode 0x20AF)
     /// instead of completing immediately - see <see cref="TryTickChanneling"/> for the completion path.
     /// </summary>
-    private static bool TryCompleteUseItemObjective(TNLConnection conn, Character character, long targetCoid)
+    private static bool TryCompleteUseItemObjective(
+        TNLConnection conn, Character character, long targetCoid, int clientObjectiveId)
     {
-        foreach (var quest in character.CurrentQuests.ToList())
+        var quests = character.CurrentQuests.ToList();
+
+        // R8: the client tells us WHICH active objective it matched for this use (UseObjectPacket.ObjectiveId,
+        // wire +0x18). When it is a real id (>0), prefer the quest whose active objective id equals it, so a
+        // target shared by use-item objectives across multiple active missions completes the objective the
+        // player's client actually resolved — not merely the first quest we happen to scan. A missing/none
+        // client id (-1/0) or one that resolves to nothing falls back to the original first-match scan, so this
+        // is strictly additive (no behavior change on single-objective targets like the tutorial compressor).
+        if (clientObjectiveId > 0)
         {
-            if (character.CompletedMissionIds.Contains(quest.MissionId))
-                continue;
-
-            var mission = AssetManager.Instance.GetMission(quest.MissionId);
-            if (mission == null
-                || !mission.Objectives.TryGetValue(quest.ActiveObjectiveSequence, out var objective))
+            foreach (var quest in quests)
             {
-                continue;
-            }
-
-            var useItem = objective.Requirements.OfType<ObjectiveRequirementUseItem>().FirstOrDefault();
-            if (useItem == null)
-                continue;
-
-            var matches = (useItem.PrimaryItem > 0 && useItem.PrimaryItem == targetCoid)
-                || (useItem.PrimaryCBID > 0 && MapObjectHasCbid(character.Map, targetCoid, useItem.PrimaryCBID));
-            if (!matches)
-                continue;
-
-            if (useItem.ProgressTime > 0 && !character.IsChanneling)
-            {
-                var reqIndex = objective.Requirements.IndexOf(useItem);
-                var startPos = character.CurrentVehicle?.Position ?? character.Position;
-                character.StartChanneling(quest.MissionId, quest.ActiveObjectiveSequence, useItem.ProgressTime, startPos);
-
-                conn.SendGamePacket(new ProgressBarPacket
+                if (TryResolveActiveUseItem(character, quest, targetCoid, out var mission, out var objective, out var useItem)
+                    && objective.ObjectiveId == clientObjectiveId)
                 {
-                    Show = true,
-                    ObjectiveCbid = objective.ObjectiveId,
-                    RequirementIndex = (byte)Math.Max(0, reqIndex),
-                });
-
-                MissionSyncLogger.Log(
-                    "UseItem: mission={0} seq={1} objId={2} started channel duration={3}s",
-                    quest.MissionId,
-                    quest.ActiveObjectiveSequence,
-                    objective.ObjectiveId,
-                    useItem.ProgressTime);
-
-                return true;
+                    return ConsumeUseItemObjective(conn, character, quest, mission, objective, useItem, targetCoid);
+                }
             }
+        }
 
-            AdvanceOrCompleteUseItemObjective(conn, character, quest, mission, objective, targetCoid);
-            return true;
+        foreach (var quest in quests)
+        {
+            if (TryResolveActiveUseItem(character, quest, targetCoid, out var mission, out var objective, out var useItem))
+                return ConsumeUseItemObjective(conn, character, quest, mission, objective, useItem, targetCoid);
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True if <paramref name="quest"/>'s ACTIVE objective is a UseItem requirement whose target matches
+    /// <paramref name="targetCoid"/> (by PrimaryItem coid or PrimaryCBID on the map object). Skips completed
+    /// missions. Outputs the resolved mission/objective/useItem for the caller to consume.
+    /// </summary>
+    private static bool TryResolveActiveUseItem(
+        Character character,
+        CharacterQuest quest,
+        long targetCoid,
+        out Mission mission,
+        out MissionObjective objective,
+        out ObjectiveRequirementUseItem useItem)
+    {
+        mission = null;
+        objective = null;
+        useItem = null;
+
+        if (character.CompletedMissionIds.Contains(quest.MissionId))
+            return false;
+
+        mission = AssetManager.Instance.GetMission(quest.MissionId);
+        if (mission == null || !mission.Objectives.TryGetValue(quest.ActiveObjectiveSequence, out objective))
+            return false;
+
+        useItem = objective.Requirements.OfType<ObjectiveRequirementUseItem>().FirstOrDefault();
+        if (useItem == null)
+            return false;
+
+        return (useItem.PrimaryItem > 0 && useItem.PrimaryItem == targetCoid)
+            || (useItem.PrimaryCBID > 0 && MapObjectHasCbid(character.Map, targetCoid, useItem.PrimaryCBID));
+    }
+
+    /// <summary>
+    /// Consume a matched UseItem objective for a quest: start a server-tracked channel (ProgressTime &gt; 0, see
+    /// <see cref="TryTickChanneling"/>) or advance/complete immediately. Always returns true (the use was consumed).
+    /// </summary>
+    private static bool ConsumeUseItemObjective(
+        TNLConnection conn,
+        Character character,
+        CharacterQuest quest,
+        Mission mission,
+        MissionObjective objective,
+        ObjectiveRequirementUseItem useItem,
+        long targetCoid)
+    {
+        if (useItem.ProgressTime > 0 && !character.IsChanneling)
+        {
+            var reqIndex = objective.Requirements.IndexOf(useItem);
+            var startPos = character.CurrentVehicle?.Position ?? character.Position;
+            character.StartChanneling(quest.MissionId, quest.ActiveObjectiveSequence, useItem.ProgressTime, startPos);
+
+            conn.SendGamePacket(new ProgressBarPacket
+            {
+                Show = true,
+                ObjectiveCbid = objective.ObjectiveId,
+                RequirementIndex = (byte)Math.Max(0, reqIndex),
+            });
+
+            MissionSyncLogger.Log(
+                "UseItem: mission={0} seq={1} objId={2} started channel duration={3}s",
+                quest.MissionId,
+                quest.ActiveObjectiveSequence,
+                objective.ObjectiveId,
+                useItem.ProgressTime);
+
+            return true;
+        }
+
+        AdvanceOrCompleteUseItemObjective(conn, character, quest, mission, objective, targetCoid);
+        return true;
     }
 
     /// <summary>
@@ -783,8 +899,6 @@ public static class NpcInteractHandler
             "NpcInteract: granted mission {0} after MissionDialogResponse",
             missionId);
 
-        conn.TryFireTutorialGateOnMissionGrant(character, missionId);
-
         // Prereq journal entry should already be cleared by 0x2070 at turn-in (CVOGMission_Finish).
     }
 
@@ -792,7 +906,7 @@ public static class NpcInteractHandler
     {
         var offers = GetOfferableMissions(character, npcCbid);
 
-        if (TutorialFollowUpMissions.TryGetValue(completedMissionId, out var followUp)
+        if (TutorialMissionProfile.FollowUpChain.TryGetValue(completedMissionId, out var followUp)
             && !character.CurrentQuests.Any(q => q.MissionId == followUp)
             && !character.CompletedMissionIds.Contains(followUp)
             && !offers.Contains(followUp))
@@ -852,7 +966,7 @@ public static class NpcInteractHandler
                 return false;
         }
 
-        if (ImplicitMissionPrereqs.TryGetValue(missionId, out var implicitReq)
+        if (TutorialMissionProfile.ImplicitPrereqs.TryGetValue(missionId, out var implicitReq)
             && !character.CompletedMissionIds.Contains(implicitReq))
         {
             return false;
@@ -946,10 +1060,6 @@ public static class NpcInteractHandler
         Character character,
         CharacterQuest quest)
     {
-        // Pre-dialog already sent 0x2071 Update progress=max. Duplicate OK-time Update can
-        // corrupt instance+0x14c before CVOGMission_Finish (Ghidra gate @ 0x00533f90:85-87).
-        conn.SendTutorialMissionPrimeBeforeFinish(character, quest.MissionId);
-
         var finishObjectiveId = 0;
         var mission = AssetManager.Instance.GetMission(quest.MissionId);
         if (mission != null
@@ -962,6 +1072,18 @@ public static class NpcInteractHandler
         // when char-only GiveMission ran (SetActive-only state); CVOGMission_Finish matches node+0x10.
         conn.ScheduleDelayedMissionFinish(quest.MissionId, finishObjectiveId);
         SendMissionRewards(conn, character, quest);
+
+        // Guns of the Expansion (3036) turned in = player met Gunny, well past the tutorial airlock: NOW
+        // re-seal it — close the big door + restore both physics barriers. Deferred to here from the fragile
+        // mid-corridor collision re-seal (16341, whose barrier Creates are stripped in MapDataLoader) so a
+        // re-created wall can never trap the player. See Map707Airlock.
+        if (quest.MissionId == Map707Airlock.GunsOfExpansionMissionId && character?.Map != null)
+        {
+            character.Map.TriggerReactions(character, Map707Airlock.SealReactions);
+            MissionSyncLogger.Log(
+                "NpcInteract: Guns-of-Expansion ({0}) turn-in -> airlock seal reactions [{1}]",
+                quest.MissionId, string.Join(",", Map707Airlock.SealReactions));
+        }
     }
 
     internal static void PushJournalMissionList(TNLConnection conn, Character character)
@@ -1054,7 +1176,7 @@ public static class NpcInteractHandler
         TFID npcTfid,
         IReadOnlyList<int> missionIds)
     {
-        if (missionIds.Contains(TutorialMissionId))
+        if (missionIds.Contains(TutorialMissionProfile.StarterMissionId))
             conn.SendTutorialMissionDialogAffirm(character);
 
         var npcCbid = FindNpcByCoid(character.Map, npcTfid.Coid)?.CBID ?? 0;

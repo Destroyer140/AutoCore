@@ -68,15 +68,24 @@ public partial class SectorServer : BaseServer, ILoopable
 
             // Server-side combat tick: decouple firing from VehicleMoved packet arrival rate.
             // This fixes "clicking fires faster than holding" when the client sends fewer movement packets while stationary.
-            try
+            // SS-02: isolate per connection so one bad vehicle cannot skip others and failures are logged.
+            // NOTE: our pool regen (UpdatePools) is folded INTO the per-COID lambda so it is also exception-isolated
+            // and is not dropped by SCAR's SS-02 rewrite.
+            var combatEntries = new List<(long Coid, Action ProcessCombat)>(Interface.MapConnections.Count);
+            foreach (var kvp in Interface.MapConnections)
             {
-                foreach (var kvp in Interface.MapConnections)
+                var conn = kvp.Value;
+                var coid = conn != null ? conn.GetPlayerCOID() : kvp.Key;
+                combatEntries.Add((coid, () =>
                 {
-                    var conn = kvp.Value;
-                    conn?.CurrentCharacter?.CurrentVehicle?.ProcessCombatIfFiring();
-                }
+                    var veh = conn?.CurrentCharacter?.CurrentVehicle;
+                    if (veh == null)
+                        return;
+                    veh.UpdatePools(delta);     // shield/power regen + heat dissipation (3000ms heartbeat cadence)
+                    veh.ProcessCombatIfFiring();
+                }));
             }
-            catch { }
+            SectorCombatTick.ProcessAll(combatEntries);
         }
     }
 

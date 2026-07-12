@@ -2,8 +2,11 @@ namespace AutoCore.Game.Entities;
 
 using AutoCore.Game.Constants;
 using AutoCore.Game.CloneBases;
+using AutoCore.Game.CloneBases.Specifics;
 using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Managers;
+using AutoCore.Game.Map;
+using AutoCore.Game.Mission;
 using AutoCore.Game.Structures;
 using AutoCore.Game.TNL.Ghost;
 using AutoCore.Utils;
@@ -55,6 +58,69 @@ public class SpawnPoint : ClonedObjectBase
 
         FillCreatures(initial: true);
         return true;
+    }
+
+    // A template vehicle spawned by this point (one-shot; RespawnTime=-1). Tracked to avoid a double-spawn if the
+    // Activate reaction fires twice.
+    private Vehicle _liveTemplateVehicle;
+
+    /// <summary>
+    /// Spawn this point's IsTemplate vehicle slot(s) — the piece the client's CVOGSpawnPoint::CreateTemplateAI
+    /// does but AutoCore's Spawn()/FillCreatures skip (IsTemplate slots are deliberately not built at load).
+    /// Called when the point is ACTIVATED by a reaction (Reaction.HandleActivateCascade routes Activate-of-a-
+    /// SpawnPoint here) — e.g. Final Exam trigger 14142 Activate[14138] spawns Gunny's car #580. Builds a real
+    /// Vehicle from the tVehicleTemplate (chassis + wheelset + turret + armor + HP + faction), stamps TemplateId
+    /// (kill-credit key), and carries the point's TriggerEvents so the car's death fires the linked trigger
+    /// (15818 -> GunnySiouxII + Back Range unlock). Gated behind Map707FinalExam.Enabled (default OFF).
+    /// See data/re_reports/template_vehicle_580_car_spawn_design.md.
+    /// </summary>
+    public void SpawnTemplateSlot()
+    {
+        if (!Map707FinalExam.Enabled || Map == null)
+            return;
+
+        if (_liveTemplateVehicle != null && _liveTemplateVehicle.Map != null)
+            return; // already spawned and still alive
+
+        foreach (var sl in Template.Spawns)
+        {
+            if (sl == null || sl.SpawnType == -1 || !sl.IsTemplate)
+                continue;
+
+            var template = AssetManager.Instance.GetVehicleTemplate(sl.SpawnType);
+            if (template == null)
+            {
+                Logger.WriteLog(LogType.Error,
+                    "SpawnPoint {0}: no tVehicleTemplate #{1} (IsTemplate slot) — cannot spawn template vehicle",
+                    ObjectId.Coid, sl.SpawnType);
+                continue;
+            }
+
+            var vehicle = new Vehicle();
+            var counter = Map.LocalCoidCounter;
+            var vehId = MapNpcIdentity.AllocateCoid(ref counter); // high range: avoids client crash 0x005D262A
+            vehicle.SetCoid(vehId.Coid, vehId.Global);
+            vehicle.InitializeFromTemplate(template, Faction, ref counter);
+            Map.LocalCoidCounter = counter;
+
+            vehicle.Layer = Layer;
+            vehicle.Position = Position;
+            vehicle.Rotation = Rotation;
+
+            // Carry this point's on-death trigger so the car's death fires it (15818 for #580).
+            if (Template.TriggerEvents is { Length: > 0 } && Template.TriggerEvents[0] >= 0)
+                vehicle.OnDeathTriggerCoid = Template.TriggerEvents[0];
+
+            vehicle.SetMap(Map);
+            vehicle.CreateGhost();
+            vehicle.Ghost?.SetMaskBits(GhostObject.PositionMask);
+            _liveTemplateVehicle = vehicle;
+
+            Logger.WriteLog(LogType.Initialize,
+                "SpawnPoint {0}: spawned template vehicle #{1} '{2}' coid={3} chassis={4} turret={5} armor={6} hp={7} faction={8} onDeathTrig={9}",
+                ObjectId.Coid, template.Id, template.Name, vehId.Coid, template.ChassisCbid,
+                template.TurretWeaponCbid, template.ArmorCbid, template.BaseHp, Faction, vehicle.OnDeathTriggerCoid);
+        }
     }
 
     /// <summary>Fill every creature slot up to a fresh random [Lower, Upper] target minus its living count.
@@ -112,15 +178,83 @@ public class SpawnPoint : ClonedObjectBase
             SpawnManager.Instance.ScheduleRespawn($"respawn_{ObjectId.Coid}", respawnMs, () => FillCreatures(initial: false));
     }
 
+    /// <summary>
+    /// Foot-to-origin height for the shared humanoid body (creature.cache / humanoid.cache in physics.glm).
+    /// Half-extent ≈ 1.1803. See Documentation/NPC_SPAWN_HEIGHT.md and client CVOGSpawnPoint::CreateCreature.
+    /// </summary>
+    internal const float CreaturePhysicsFootOffset = 1.1803f;
+
+    /// <summary>
+    /// Applies map-NPC COID policy (global + high range) used by <see cref="SpawnCreature"/>.
+    /// Fixes the client crash 0x005D262A on map transfer (local COIDs collided with client map-object TFIDs).
+    /// </summary>
+    internal static void AssignMapNpcIdentity(Creature creature, ref long localCoidCounter)
+    {
+        ArgumentNullException.ThrowIfNull(creature);
+        var objectId = MapNpcIdentity.AllocateCoid(ref localCoidCounter);
+        creature.SetCoid(objectId.Coid, objectId.Global);
+    }
+
+    /// <summary>Clamps a literal spawn level into the valid byte range (1..255). Used by tests / non-enhanced paths.</summary>
+    internal static byte CalculateSpawnLevel(int baseLevel, int levelOffset)
+    {
+        var calculatedLevel = baseLevel + levelOffset;
+        return (byte)Math.Max(1, Math.Min(255, calculatedLevel));
+    }
+
+    /// <summary>
+    /// Elevates static interactive NPCs (IsNPC != 0) so the body origin sits above terrain. The client ghost
+    /// path (GhostCreature::unpackUpdate @0x5d2e40) applies server XYZ verbatim with NO terrain snap, so we
+    /// replicate the client's CreateCreature FlyingHeight + foot-offset math server-side. Combat mobs (IsNPC==0)
+    /// are returned unchanged. See Documentation/NPC_SPAWN_HEIGHT.md.
+    /// </summary>
+    internal static Vector3 ApplyStaticNpcSpawnHeight(
+        Vector3 spawnPosition,
+        CreatureSpecific creatureSpecific,
+        string physicsName)
+    {
+        if (creatureSpecific == null || creatureSpecific.IsNPC == 0)
+            return spawnPosition;
+
+        var scale = creatureSpecific.PhysicsScale;
+        if (scale <= 0f || !float.IsFinite(scale))
+            scale = 1f;
+
+        var y = spawnPosition.Y
+            + creatureSpecific.FlyingHeight
+            + ResolvePhysicsFootOffset(physicsName) * scale;
+
+        return new Vector3(spawnPosition.X, y, spawnPosition.Z);
+    }
+
+    /// <summary>Foot offset for known physics bodies. Interactive NPCs almost always use "creature" (or empty).</summary>
+    internal static float ResolvePhysicsFootOffset(string physicsName)
+    {
+        if (string.IsNullOrWhiteSpace(physicsName))
+            return CreaturePhysicsFootOffset;
+
+        if (physicsName.Equals("creature", StringComparison.OrdinalIgnoreCase) ||
+            physicsName.Equals("humanoid", StringComparison.OrdinalIgnoreCase))
+            return CreaturePhysicsFootOffset;
+
+        return 0f;
+    }
+
     private Creature SpawnCreature(int cbid, SpawnPointTemplate.SpawnList spawnList, int slot)
     {
         // TODO: faction of the creature should be the faction of the spawnpoint?
 
         var creature = new Creature();
-        creature.SetCoid(Map.LocalCoidCounter++, false);
+        // Global=true + high COID range (MapNpcIdentity): fixes client crash 0x005D262A on map transfer.
+        var counter = Map.LocalCoidCounter;
+        AssignMapNpcIdentity(creature, ref counter);
+        Map.LocalCoidCounter = counter;
         creature.LoadCloneBase(cbid);
         creature.SetupCBFields();
         creature.SpawnSlot = slot;
+
+        // Base spawn position, scattered within Radius so a slot's multiple creatures don't stack.
+        var spawnPos = ScatterPosition();
 
         // Resolve creature level + enhancement (tCreatureEnhancement tier system).
         var cloneBaseCreature = creature.CloneBaseObject as CloneBases.CloneBaseCreature;
@@ -144,25 +278,29 @@ public class SpawnPoint : ClonedObjectBase
                 creature.Level = (byte)Math.Max(1, Math.Min(255, (int)baseLevel));
                 creature.ScaleHealthForLevel((byte)baseLevel);
             }
+
+            // Static interactive NPCs need a server-supplied corrected Y (client ghost-apply does NOT snap).
+            creature.Position = ApplyStaticNpcSpawnHeight(
+                spawnPos,
+                cloneBaseCreature.CreatureSpecific,
+                cloneBaseCreature.SimpleObjectSpecific.PhysicsName);
         }
         else
         {
             creature.Level = 1;
+            creature.Position = spawnPos;
             Logger.WriteLog(LogType.Error, $"SpawnPoint.SpawnCreature: Creature CBID={cbid} is not a CloneBaseCreature, defaulting to level 1");
         }
 
         creature.Layer = Layer;
-        creature.Position = ScatterPosition();
         creature.Rotation = Rotation;
         creature.SpawnOwner = ObjectId.Coid;
         creature.SetMap(Map);
         creature.CreateGhost();
 
-        var cloneNpc = cloneBaseCreature?.CreatureSpecific?.IsNPC ?? 0;
-        // NPCs: omit PositionMask so the client snaps feet via SpawnOwner + map terrain (authoritative).
-        // Pushing server Y overrides client terrain placement and causes "in concrete" on uneven pads.
-        if (cloneNpc == 0)
-            creature.Ghost?.SetMaskBits(GhostObject.PositionMask);
+        // Stream the (height-corrected) position for ALL creatures: the client ghost path applies server XYZ
+        // verbatim and never self-terrain-places, so omitting PositionMask leaves NPCs at their create default.
+        creature.Ghost?.SetMaskBits(GhostObject.PositionMask);
 
         return creature;
     }

@@ -124,9 +124,11 @@ public class GhostVehicle : GhostObject
                 stream.WriteBits(32, BitConverter.GetBytes(0)); // PatrolDistance
             }
 
-            if (stream.WriteFlag(false)) // TemplateId != -1
+            // A template-spawned AI vehicle carries its tVehicleTemplate index here; the client stamps it onto
+            // vehicle+0x14c and re-derives the template's name + visuals (e.g. #580 = "Armsman 'Gunny' Sioux").
+            if (stream.WriteFlag(parentVehicle.TemplateId != -1)) // TemplateId != -1
             {
-                stream.WriteInt(0, 20); // TemplateId
+                stream.WriteInt((uint)parentVehicle.TemplateId, 20); // TemplateId
             }
 
             if (stream.WriteFlag(false)) // CoidSpawnOwner != -1
@@ -353,26 +355,26 @@ public class GhostVehicle : GhostObject
 
         if (stream.WriteFlag((updateMask & HeatMask) != 0))
         {
-            // Max heat from the equipped powerplant clonebase (PowerPlantSpecific.HeatMaximum); was hardcoded 0.
-            var maxHeat = (parentVehicle.PowerPlant?.CloneBaseObject as CloneBasePowerPlant)?.PowerPlantSpecific.HeatMaximum ?? 0;
-            stream.WriteBits(32, BitConverter.GetBytes(maxHeat));
+            // CURRENT heat — the client derives MAX itself from the powerplant (CalculateMaximumHeat). Sending
+            // max here (the old bug) made the client read heat==max => permanent near-overheat.
+            stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.Heat));
         }
 
         if (stream.WriteFlag((updateMask & ShieldMaxMask) != 0))
         {
-            stream.WriteBits(32, BitConverter.GetBytes(100)); // MaxShield
+            stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.MaxShield));
         }
 
         if (stream.WriteFlag((updateMask & ShieldMask) != 0))
         {
-            stream.WriteBits(32, BitConverter.GetBytes(0)); // Shield
+            stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.Shield));
         }
 
         if (stream.WriteFlag((updateMask & PowerMask) != 0))
         {
-            // Max power from the equipped powerplant clonebase (PowerPlantSpecific.PowerMaximum); was hardcoded 100.
-            var maxPower = (parentVehicle.PowerPlant?.CloneBaseObject as CloneBasePowerPlant)?.PowerPlantSpecific.PowerMaximum ?? 0;
-            stream.WriteBits(32, BitConverter.GetBytes(maxPower));
+            // CURRENT power — the client derives MAX itself from the powerplant (PowerMaximum). Sending max
+            // here (the old bug) made the power bar frozen-full and unable to drain.
+            stream.WriteBits(32, BitConverter.GetBytes(parentVehicle.Power));
         }
 
         if (stream.WriteFlag((updateMask & TokenMask) != 0))
