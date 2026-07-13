@@ -646,12 +646,18 @@ public static class NpcInteractHandler
         }
         else if (remaining.Count > 0)
         {
-            // Genuine multi-step (a non-delivery next objective, e.g. kill/patrol). Advance server-side.
-            // NOTE: this remains client-invisible until the general objective-activate fix lands (RE the
-            // 0x206C GiveMission / 0x205B MissionUpdate add path) — see objective-advance-client-cannot-add.
-            SendObjectiveState(conn, character, quest, MissionObjectiveState.Update);
+            // Genuine multi-step (a non-delivery next objective, e.g. kill/patrol). Advance via 0x2070
+            // CompleteDynamicObjective on the CURRENT objective — the REAL in-place advance. The client
+            // handler (CompleteObjective @0x00533f90 -> AddNewObjective @0x00531b00) completes it AND inserts
+            // the next objective into BOTH char+0x548 and char+0x55c. 0x2071 State=New could not do this (it
+            // only updates an already-present record — see objective-advance-client-cannot-add), which is why
+            // the old code stranded the client. Mirrors the kill-credit advance path, which already uses 0x2070.
+            conn.SendGamePacket(new CompleteDynamicObjectivePacket
+            {
+                MissionId = quest.MissionId,
+                ObjectiveId = objective.ObjectiveId,
+            });
             quest.ActiveObjectiveSequence = remaining[0].Sequence;
-            SendObjectiveState(conn, character, quest, MissionObjectiveState.New);
             MissionPersistence.Instance.OnQuestChanged(character, quest); // persist mid-mission advance
             return true;
         }
