@@ -216,6 +216,16 @@ public partial class TNLConnection
     /// <summary>True once this session's map has a non-empty mission-reaction prime queue (initialized in sectorReady).</summary>
     private bool HasMissionPrimeQueue => _sectorHashPrimeQueue is { Count: > 0 };
 
+    /// <summary>v300 reward picker: coids of the mission-reward CANDIDATE clone-objects created for the
+    /// currently-open mission dialog. They exist only so the client's reward picker can Fetch them by coid;
+    /// deleted (map-removed + DestroyObject) when a new dialog opens or on turn-in. See mission-journal-system.</summary>
+    internal List<long> OpenDialogRewardCoids { get; } = new();
+
+    /// <summary>v302: (missionId,seq) of turn-in objectives whose PATROL sub-requirement the server has already
+    /// marked satisfied on the client (e.g. Final Exam seq1 "Follow waypoints"), so it isn't re-sent every tick
+    /// while parked on the waypoint. The objective still awaits the Deliver (talk-to-NPC) turn-in.</summary>
+    internal HashSet<(int mission, byte seq)> PatrolSatisfiedTurnIns { get; } = new();
+
     /// <summary>
     /// Client journal can retain retail mission 714 after dual-entry picker Accept — scrub via 0x20B2.
     /// </summary>
@@ -651,6 +661,20 @@ public partial class TNLConnection
             else
                 _objectiveStateSent = true;
         }
+        // NOTE (v299): the v298 else-branch that re-sent PushJournalMissionList (0x8010) + SendObjectiveStatePackets
+        // on map entry was REMOVED. Ghidra RE (CVOGCharacter::DecodePacket @0x534bd0) showed 0x8010 only feeds the
+        // CONVOY roster (never the personal journal +0x540), and a 0x2071 is a no-op unless the mission is already
+        // in the journal. A carried mission is now repopulated the correct way: the CreateCharacterExtended quest
+        // tail (CharacterQuest.Write, fixed record layout) rebuilds +0x540 + the active objective on every map
+        // rebuild. See memory carried-mission-lost-on-transfer.md.
+
+        // v306 Mission Inventory: re-emit the active quests' GiveItemOnStart items (e.g. mission 3979's GPS Unit)
+        // on map entry. The client rebuilds its inventory from the create stream on every map, so a quest item
+        // granted on a previous map (the GPS on 693) would otherwise be gone before its turn-in NPC (Kid Gareth
+        // on 558). reGrant destroys the stale coids + re-creates fresh ones. No-op unless an active quest's
+        // active objective has a GiveItemOnStart Deliver requirement. Runs once per map entry (post _missionsSynced).
+        foreach (var quest in character.CurrentQuests)
+            NpcInteractHandler.GrantQuestDeliverItems(this, character, quest, reGrant: true);
 
         MissionSyncLogger.Log(
             "MissionSync DONE char={0} reason={1} build={2}",

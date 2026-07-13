@@ -1,17 +1,22 @@
 namespace AutoCore.Game.Structures;
 
+using System.Linq;
 using AutoCore.Game.Managers;
 
 /// <summary>
 /// Represents a player's current quest/mission state.
 /// The client expects 72 bytes per quest in CreateCharacterExtendedPacket.
 ///
-/// Structure (72 bytes total) - Partially reverse-engineered:
-/// - Offset 0:  Mission ID (4 bytes, int)
-/// - Offset 4:  Active Objective Sequence (1 byte)
-/// - Offset 5:  State/Flags (1 byte)
-/// - Offset 6:  Padding (2 bytes)
-/// - Offset 8:  Objective progress data (64 bytes - 8 objectives x 8 bytes each)
+/// Structure (72 bytes total), verified against the client parser CVOGCharacter::DecodePacket
+/// @0x534bd0 (Ghidra) and matched to floppypancakes4u's fork:
+/// - +0x00 mission id (int); +0x04 reserved
+/// - +0x08 ten mission saved-state dwords (client copies into the mission's 0x30-byte extra-info,
+///         inited to -1 for a newly granted mission)
+/// - +0x30 GLOBAL active-objective id (int) — the client looks the objective up by THIS and inserts
+///         it into the active-objective hash (+0x548); a wrong value here leaves the mission in the
+///         journal hash (+0x540) with NO objective, so the journal UI never renders it ("mission
+///         vanishes on map transfer" root cause).
+/// - +0x34 four objective saved-state floats (RestoreRequirements progress slots); +0x44 reserved
 /// </summary>
 public class CharacterQuest
 {
@@ -26,6 +31,12 @@ public class CharacterQuest
     // Each objective: 4 bytes current progress, 4 bytes max progress
     public int[] ObjectiveProgress { get; set; } = new int[MaxObjectives];
     public int[] ObjectiveMax { get; set; } = new int[MaxObjectives];
+
+    /// <summary>v306: coids of the mission/quest items granted for this quest via a Deliver requirement's
+    /// GiveItemOnStart (e.g. the GPS Unit CBID 20045). Runtime-only — NOT serialized in <see cref="Write"/>
+    /// (the 72-byte wire record has no room). Used to DestroyObject the item on TakeItemAtEnd + re-grant on
+    /// map entry.</summary>
+    public List<long> GrantedItemCoids { get; } = new();
 
     public CharacterQuest(int missionId, byte activeObjectiveSequence = 0)
     {
@@ -42,30 +53,54 @@ public class CharacterQuest
     }
 
     /// <summary>
-    /// Write the quest state to the packet (72 bytes total).
+    /// Write the quest state to the packet (72 bytes total) in the exact layout the client's
+    /// CreateCharacterExtended parser (CVOGCharacter::DecodePacket @0x534bd0) reads. The active-objective
+    /// id at +0x30 is what makes the mission render in the journal after a map transfer — see class remarks.
     /// </summary>
     public void Write(BinaryWriter writer)
     {
-        // Mission ID (4 bytes)
         writer.Write(MissionId);
+        writer.Write(0); // +0x04 reserved/ignored by the client parser
 
-        // Active objective sequence (1 byte)
-        writer.Write(ActiveObjectiveSequence);
+        // +0x08: ten saved-state dwords the client copies into the mission's 0x30-byte extra-info object.
+        // A newly granted mission initializes them to -1 (client's own default for an ungranted mission).
+        for (var i = 0; i < 10; ++i)
+            writer.Write(-1);
 
-        // State/Flags (1 byte)
-        writer.Write(State);
+        var mission = AssetManager.Instance.GetMission(MissionId);
+        var objective = mission != null
+            && mission.Objectives.TryGetValue(ActiveObjectiveSequence, out var activeObjective)
+                ? activeObjective
+                : null;
 
-        // Padding (2 bytes)
-        writer.Write((short)0);
+        writer.Write(objective?.ObjectiveId ?? -1); // +0x30 global active-objective id (drives journal render)
 
-        // Objective progress data (64 bytes = 8 objectives x 8 bytes)
-        for (int i = 0; i < MaxObjectives; i++)
+        // +0x34: four objective progress floats (client's RestoreRequirements). Place the normalized
+        // progress into each requirement's authored state slot; default slot 0 when none is authored.
+        var slots = new float[4];
+        if (objective != null)
         {
-            writer.Write(ObjectiveProgress[i]);  // 4 bytes
-            writer.Write(ObjectiveMax[i]);       // 4 bytes
+            var progress = ActiveObjectiveSequence < ObjectiveProgress.Length
+                ? ObjectiveProgress[ActiveObjectiveSequence]
+                : 0;
+            var maximum = ActiveObjectiveSequence < ObjectiveMax.Length
+                ? Math.Max(1, ObjectiveMax[ActiveObjectiveSequence])
+                : 1;
+            var normalized = Math.Clamp((float)progress / maximum, 0.0f, 1.0f);
+            var authoredSlots = objective.Requirements
+                .Select(requirement => (int)requirement.FirstStateSlot)
+                .Where(slot => slot < slots.Length)
+                .Distinct()
+                .ToList();
+            if (authoredSlots.Count == 0)
+                authoredSlots.Add(0);
+            foreach (var slot in authoredSlots)
+                slots[slot] = normalized;
         }
 
-        // Total: 4 + 1 + 1 + 2 + 64 = 72 bytes
+        foreach (var slot in slots)
+            writer.Write(slot);
+        writer.Write(0); // +0x44 reserved/ignored by the client parser
     }
 
     public void PopulateFromAssets()

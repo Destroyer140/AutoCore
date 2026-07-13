@@ -476,6 +476,72 @@ public class LootManager : Singleton<LootManager>
     }
 
     /// <summary>
+    /// v306: grants a MISSION/QUEST item (e.g. mission 3979's GPS Unit CBID 20045) into the player's inventory.
+    /// The client routes it to the "Mission" tab of the I window automatically by the item's clonebase object
+    /// class (def+0x38==4, client CDlgInvMission @0x8bd250) — so we set NO flag: PossibleMissionItem MUST stay
+    /// false (obj+0x17c bit19 is a delivery-COUNT exclusion, not the tab filter — setting it would make a
+    /// RequireItemToComplete turn-in never enable). Unlike cargo loot it does NOT take a cargo grid cell (quest
+    /// items shouldn't clutter cargo / fail when full); it's tracked by coid for TakeItemAtEnd removal. Item is
+    /// created GLOBAL so the 0x2047 add-item handler (global LookupByCoid) resolves it. Returns the coid, or -1.
+    /// </summary>
+    public long GrantMissionItem(int cbid, Character character)
+    {
+        var conn = character?.OwningConnection;
+        var map = character?.Map;
+        if (conn == null || map == null)
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.GrantMissionItem: cbid {cbid} - character/connection/map null");
+            return -1;
+        }
+
+        var cloneBase = AssetManager.Instance.GetCloneBase(cbid);
+        if (cloneBase == null)
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.GrantMissionItem: CloneBase not found for CBID {cbid}");
+            return -1;
+        }
+
+        CreateSimpleObjectPacket createPacket = cloneBase.Type switch
+        {
+            CloneBaseObjectType.Armor => new CreateArmorPacket(),
+            CloneBaseObjectType.Weapon => new CreateWeaponPacket(),
+            CloneBaseObjectType.PowerPlant => new CreatePowerPlantPacket(),
+            CloneBaseObjectType.WheelSet => new CreateWheelSetPacket(),
+            _ => new CreateSimpleObjectPacket()
+        };
+
+        var item = ClonedObjectBase.AllocateNewObjectFromCBID(cbid);
+        if (item == null)
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.GrantMissionItem: unable to create item {cbid}");
+            return -1;
+        }
+
+        var assignedCoid = map.LocalCoidCounter++;
+        item.SetCoid(assignedCoid, true); // GLOBAL — the 0x2047 handler resolves the item in the global list
+        item.LoadCloneBase(cbid);
+
+        if (item is not SimpleObject simpleObject)
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.GrantMissionItem: item {cbid} is not a SimpleObject ({item.GetType().Name})");
+            return -1;
+        }
+
+        simpleObject.WriteToPacket(createPacket);
+        createPacket.IsInInventory = true;
+        createPacket.IsBound = false;
+        createPacket.IsIdentified = true;
+        // PossibleMissionItem stays false (see summary) — tab routing is the clonebase class, not this flag.
+
+        conn.SendGamePacket(createPacket);
+        conn.SendGamePacket(new InventoryAddItemPacket { ItemCoid = assignedCoid, Count = 1, FlagA = 0, FlagB = 1 }, skipOpcode: true);
+
+        Logger.WriteLog(LogType.Debug,
+            $"LootManager.GrantMissionItem: mission item {cloneBase.CloneBaseSpecific.UniqueName} (CBID {cbid}, COID {assignedCoid}) to {character.Name}'s Mission tab");
+        return assignedCoid;
+    }
+
+    /// <summary>
     /// Spawns a loot item at the specified position and broadcasts it to all players in the map.
     /// </summary>
     public void SpawnLootItem(int cbid, Vector3 position, Quaternion rotation, SectorMap map)
@@ -551,6 +617,68 @@ public class LootManager : Singleton<LootManager>
 
         var itemName = AssetManager.Instance.GetCloneBase(cbid)?.CloneBaseSpecific.UniqueName ?? "Unknown";
         Logger.WriteLog(LogType.Debug, $"LootManager.SpawnLootItem: Spawned {itemName} (CBID {cbid}, COID {assignedCoid}) at {position}");
+    }
+
+    /// <summary>
+    /// v300 reward picker: creates a mission-reward CANDIDATE item as a sector clone-object registered in the
+    /// client's object list — so the mission-complete "Select a Reward" picker (CDlgNPC::SetItems @0x8aa760)
+    /// can Fetch it by coid — but flagged PossibleMissionItem (client obj+0x17c bit2) so the client does NOT
+    /// render it as world loot / ground pickup. Sent ONLY to the owning player (no broadcast, no ghost — the
+    /// SpawnLootItem double-create trap). Returns the assigned coid (nonzero low, high=0), or -1 on failure.
+    /// </summary>
+    public long CreateRewardCandidate(int cbid, Character character)
+    {
+        var conn = character?.OwningConnection;
+        var map = character?.Map;
+        if (conn == null || map == null)
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.CreateRewardCandidate: cbid {cbid} - character/connection/map null");
+            return -1;
+        }
+
+        var item = ClonedObjectBase.AllocateNewObjectFromCBID(cbid);
+        if (item == null)
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.CreateRewardCandidate: unable to create item {cbid}");
+            return -1;
+        }
+
+        var assignedCoid = map.LocalCoidCounter++;
+        item.SetCoid(assignedCoid, false);
+        item.LoadCloneBase(cbid);
+        item.Position = character.Position;
+        item.Rotation = Quaternion.Default;
+        item.Faction = -1;
+        item.SetMap(map);
+
+        if (item is not SimpleObject simpleObject)
+        {
+            Logger.WriteLog(LogType.Error, $"LootManager.CreateRewardCandidate: item {cbid} is not a SimpleObject ({item.GetType().Name})");
+            item.SetMap(null);
+            return -1;
+        }
+
+        // CreateSimpleObject (not the type-specific packets) mirrors SpawnLootItem: the base fields register the
+        // object into the client sector clone list (the hash SetItems' Fetch @DAT_00d1b644+0xe4e8 queries); the
+        // icon/name resolve from the clonebase by cbid. PossibleMissionItem=true is the single flag that makes it
+        // a reward candidate (Fetchable) instead of world loot.
+        var createPacket = new CreateSimpleObjectPacket();
+        simpleObject.WriteToPacket(createPacket);
+        // v304: CoidStore is the client's reward-picker Fetch KEY. SimpleObject.WriteToPacket hardcodes it to
+        // -1, so the reward candidate was registered as coid -1 while the 0x206D reward slot carried the item's
+        // real coid -> CDlgNPC::SetItems Fetch @0x4bae70 (matches obj+0x160/+0x164 = CoidStore) missed -> empty
+        // "Select A Reward" field + the client's mission-has-rewards gate softlocked "Complete". Set it so the
+        // registered key == the coid we wire into the 0x206D slot ({coid.low, 0}).
+        createPacket.CoidStore = assignedCoid;
+        createPacket.PossibleMissionItem = true;
+        createPacket.IsInInventory = false;
+        createPacket.IsBound = false;
+
+        conn.SendGamePacket(createPacket);
+
+        Logger.WriteLog(LogType.Debug,
+            $"LootManager.CreateRewardCandidate: reward candidate cbid={cbid} coid={assignedCoid} for {character.Name}");
+        return assignedCoid;
     }
 
     private void BroadcastPacketToMap(SectorMap map, BasePacket packet)

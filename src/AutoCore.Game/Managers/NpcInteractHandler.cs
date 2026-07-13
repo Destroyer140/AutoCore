@@ -53,10 +53,15 @@ public static class NpcInteractHandler
     internal static Vector3 GetInteractMeasurePoint(Character character)
     {
         var vehicle = character.CurrentVehicle;
-        var basePos = vehicle?.Position ?? character.Position;
-        if (vehicle == null)
-            return basePos;
 
+        // In a TOWN the player is ON FOOT — the vehicle ghost is filtered out of town maps
+        // (SectorMap.ObjectsInRange), so the car stays parked at the town entry and its position is stale
+        // (~90+ units from where the character actually walked → every interaction fails the range check).
+        // Measure from the CHARACTER on foot there; the car-forward point only applies when actually driving.
+        if (vehicle == null || (character.Map?.MapData.ContinentObject.IsTown ?? false))
+            return character.Position;
+
+        var basePos = vehicle.Position;
         var rot = vehicle.Rotation;
         // Vehicle forward in the XZ ground plane = rotated local +Z axis (identical to Vehicle.AcquireFireTargets).
         float fx = 2f * (rot.X * rot.Z + rot.W * rot.Y);
@@ -461,10 +466,10 @@ public static class NpcInteractHandler
                 return true;
             }
 
-            quest.State = 1;
-            character.CompletedMissionIds.Add(quest.MissionId);
-            SendMissionCompletion(conn, character, quest);
-            character.CurrentQuests.Remove(quest);
+            // v301: last objective. If it's an NPC turn-in (ReturnToNPC==-1, e.g. Wrecking Machine "kill the
+            // facility, report back to Helena") do NOT auto-complete on the kill — leave the quest active
+            // (progress shown above) so talking to the turn-in NPC opens the completion dialog + reward picker.
+            CompleteMissionOrAwaitTurnIn(conn, character, quest, objective);
             return true;
         }
 
@@ -494,7 +499,81 @@ public static class NpcInteractHandler
             return true;
         }
 
+        // v301: giver turn-in — a final objective with ReturnToNPC==-1 and NO explicit Deliver requirement
+        // (e.g. Wrecking Machine 2968: kill the facility, report back to the giver Instructor Helena) turns in
+        // at the mission GIVER once its field task is satisfied. See data/re_reports/abrupt_completion_bug_report.md.
+        if (objective.ReturnToNPC == -1 && mission.NPC > 0 && mission.NPC == npcCbid
+            && IsObjectiveFieldSatisfied(quest))
+        {
+            return true;
+        }
+
         return false;
+    }
+
+    /// <summary>The active objective's field task (kill/patrol/use progress) has reached its required count.</summary>
+    private static bool IsObjectiveFieldSatisfied(CharacterQuest quest)
+    {
+        var seq = quest.ActiveObjectiveSequence;
+        var required = seq < quest.ObjectiveMax.Length ? Math.Max(1, quest.ObjectiveMax[seq]) : 1;
+        return seq < quest.ObjectiveProgress.Length && quest.ObjectiveProgress[seq] >= required;
+    }
+
+    /// <summary>True if <paramref name="objective"/> is fully satisfied by delivering to <paramref name="npcCbid"/>
+    /// right now — every requirement is a Deliver to THIS npc (or a target-less TakeItemAtEnd bookkeeping step).
+    /// Used to chain a delivery hand-off to completion in one turn-in (3979 seq0->seq2) rather than advancing to
+    /// a client-invisible objective. Any non-deliver requirement, or a deliver to a DIFFERENT explicit npc, makes
+    /// it non-chainable (it needs other work / another location) — see objective-advance-client-cannot-add.</summary>
+    private static bool IsDeliveryHandoffStep(MissionObjective objective, int npcCbid)
+    {
+        if (objective == null || objective.Requirements.Count == 0)
+            return false;
+
+        var hasDeliverHere = false;
+        foreach (var req in objective.Requirements)
+        {
+            if (req is ObjectiveRequirementDeliver d)
+            {
+                if (d.NPCTargetCBID > 0 && d.NPCTargetCBID != npcCbid)
+                    return false; // a delivery to a different NPC = a separate hand-off elsewhere
+                hasDeliverHere = true;
+            }
+            else
+            {
+                return false; // kill / patrol / go-to etc. -> genuine next step, do not chain
+            }
+        }
+
+        return hasDeliverHere;
+    }
+
+    /// <summary>v301: a mission whose completing objective is an NPC turn-in (MissionObjective.ReturnToNPC == -1,
+    /// e.g. Final Exam "Meet Gunny", Wrecking Machine "report back") must NOT auto-complete on the world event
+    /// (patrol proximity / final kill / use-item). The field task is satisfied, but the mission completes only
+    /// when the player TALKS to the turn-in NPC — which opens the completion dialog + reward picker + grants the
+    /// rewards (retail has NO proximity completion for a deliver/return objective). ReturnToNPC==0 = genuine
+    /// in-world auto-complete (unchanged). See data/re_reports/abrupt_completion_bug_report.md.</summary>
+    private static bool RequiresNpcTurnIn(MissionObjective objective) => objective.ReturnToNPC == -1;
+
+    /// <summary>Complete the mission in-world, OR (if the completing objective is an NPC turn-in) leave it active
+    /// awaiting the talk-to-NPC dialog turn-in. Returns true if the mission was completed here.</summary>
+    private static bool CompleteMissionOrAwaitTurnIn(
+        TNLConnection conn, Character character, CharacterQuest quest, MissionObjective objective)
+    {
+        if (RequiresNpcTurnIn(objective))
+        {
+            MissionSyncLogger.Log(
+                "NpcInteract: mission={0} seq={1} field task done -> AWAITING NPC turn-in (ReturnToNPC=-1)",
+                quest.MissionId,
+                quest.ActiveObjectiveSequence);
+            return false;
+        }
+
+        quest.State = 1;
+        character.CompletedMissionIds.Add(quest.MissionId);
+        SendMissionCompletion(conn, character, quest);
+        character.CurrentQuests.Remove(quest);
+        return true;
     }
 
     private static bool TryCompleteDeliverFromDialog(
@@ -524,12 +603,19 @@ public static class NpcInteractHandler
             }
         }
 
-        if (deliver == null)
-            return false;
-
         var seq = quest.ActiveObjectiveSequence;
-        var required = deliver.NumToDeliver > 0 ? deliver.NumToDeliver : quest.ObjectiveMax[seq];
-        quest.ObjectiveProgress[seq] = required;
+        if (deliver != null)
+        {
+            var required = deliver.NumToDeliver > 0 ? deliver.NumToDeliver : quest.ObjectiveMax[seq];
+            quest.ObjectiveProgress[seq] = required;
+        }
+        else if (!(objective.ReturnToNPC == -1 && mission.NPC == npcCbid && IsObjectiveFieldSatisfied(quest)))
+        {
+            // v301: no explicit Deliver requirement AND not a satisfied giver turn-in -> not completable here.
+            // (The giver case — e.g. Wrecking Machine kill-then-report — falls through to completion below with
+            // its field task already satisfied by the kill; HasDeliverTurnIn above already gated it.)
+            return false;
+        }
 
         Logger.WriteLog(LogType.Debug,
             "NpcInteract: dialog turn-in mission={0} seq={1} npc={2}",
@@ -537,13 +623,34 @@ public static class NpcInteractHandler
             seq,
             npcCbid);
 
-        var hasNext = mission.Objectives.Values.Any(o => o.Sequence > seq);
-        if (hasNext)
+        // v306: if this delivery objective takes the quest item at end (3979 seq2 -> GPS Unit), consume it.
+        ConsumeQuestDeliverItems(conn, character, quest, objective);
+
+        // The client cannot activate a not-yet-present objective in place: inbound 0x2071 only UPDATES
+        // objective records already in char+0x55c, and there is no client-local advance (RE 2026-07-13,
+        // memory objective-advance-client-cannot-add). So a server advance to a later sequence strands the
+        // client on the current objective (mission 3979 Kid-Gareth "wrong in-progress text"). For a delivery
+        // hand-off — 3979 seq0 "Deliver GPS to Gareth" -> seq2 "Deliver GPS to Gareth" (TakeItemAtEnd) — every
+        // remaining objective is satisfied by THIS same-NPC delivery = one logical turn-in, so chain through
+        // them and complete now (keyed on the still-client-visible objId) instead of advancing into the void.
+        var remaining = mission.Objectives.Values
+            .Where(o => o.Sequence > seq)
+            .OrderBy(o => o.Sequence)
+            .ToList();
+
+        if (remaining.Count > 0 && remaining.All(o => IsDeliveryHandoffStep(o, npcCbid)))
         {
+            foreach (var later in remaining)
+                ConsumeQuestDeliverItems(conn, character, quest, later); // 3979 seq2 -> remove GPS Unit
+            // fall through to completion below WITHOUT advancing ActiveObjectiveSequence (stays client-visible)
+        }
+        else if (remaining.Count > 0)
+        {
+            // Genuine multi-step (a non-delivery next objective, e.g. kill/patrol). Advance server-side.
+            // NOTE: this remains client-invisible until the general objective-activate fix lands (RE the
+            // 0x206C GiveMission / 0x205B MissionUpdate add path) — see objective-advance-client-cannot-add.
             SendObjectiveState(conn, character, quest, MissionObjectiveState.Update);
-            quest.ActiveObjectiveSequence = mission.Objectives.Values
-                .Where(o => o.Sequence > seq)
-                .Min(o => o.Sequence);
+            quest.ActiveObjectiveSequence = remaining[0].Sequence;
             SendObjectiveState(conn, character, quest, MissionObjectiveState.New);
             return true;
         }
@@ -552,6 +659,7 @@ public static class NpcInteractHandler
         character.CompletedMissionIds.Add(missionId);
         SendMissionCompletion(conn, character, quest);
         character.CurrentQuests.Remove(quest);
+        conn.PatrolSatisfiedTurnIns.RemoveWhere(k => k.mission == missionId); // v302: allow re-satisfy on re-accept
 
         if (missionId == TutorialMissionProfile.StarterMissionId)
             character.TutorialGiveMissionDispatched = true;
@@ -608,6 +716,42 @@ public static class NpcInteractHandler
 
             var seq = quest.ActiveObjectiveSequence;
             var hasNext = mission.Objectives.Values.Any(o => o.Sequence > seq);
+
+            // v302: a FINAL turn-in objective (ReturnToNPC==-1) with a patrol sub-requirement — Final Exam seq1
+            // is "Follow waypoints" [Patrol] + "Speak with Gunny" [Deliver]. Reaching the waypoint SATISFIES the
+            // patrol requirement but must NOT complete the mission: the Deliver (talk to Gunny) is the real
+            // turn-in. Mark the patrol slot done ONCE (per-requirement 0x2071, mirrors the kill-progress path) so
+            // the client's "Follow waypoints" checks off AND its IsMissionComplete @0x52b420 passes when the
+            // player talks to Gunny => the completion panel + reward picker (v300) open. Then leave the objective
+            // active. (v301 mistakenly SKIPPED the patrol entirely, so it never satisfied client-side and the
+            // turn-in showed the red in-progress text instead of the panel.)
+            if (!hasNext && RequiresNpcTurnIn(objective))
+            {
+                if (conn.PatrolSatisfiedTurnIns.Add((quest.MissionId, seq)))
+                {
+                    var reqBit = objective.Requirements.IndexOf(patrol);
+                    if (reqBit < 0)
+                        reqBit = 0;
+
+                    var patrolDone = new ObjectiveStatePacket
+                    {
+                        ObjectiveBitmask = 1u << reqBit,
+                        MissionId = objective.ObjectiveId,
+                        UseSlotProgress = true,
+                    };
+                    if (patrol.FirstStateSlot < ObjectiveStatePacket.SlotCount)
+                        patrolDone.SlotProgress[patrol.FirstStateSlot] = 1f;
+                    conn.SendGamePacket(patrolDone);
+
+                    MissionSyncLogger.Log(
+                        "AutoPatrol: mission={0} seq={1} patrol waypoint reached -> requirement satisfied, AWAITING NPC turn-in",
+                        quest.MissionId,
+                        seq);
+                }
+
+                continue;
+            }
+
             MissionSyncLogger.Log(
                 "AutoPatrol: mission={0} seq={1} objId={2} target={3} reached -> {4} (0x2070)",
                 quest.MissionId,
@@ -793,10 +937,9 @@ public static class NpcInteractHandler
         }
         else
         {
-            quest.State = 1;
-            character.CompletedMissionIds.Add(quest.MissionId);
-            SendMissionCompletion(conn, character, quest);
-            character.CurrentQuests.Remove(quest);
+            // v301: a final use-item objective that turns in at an NPC (ReturnToNPC==-1) awaits the talk-to-NPC
+            // dialog turn-in instead of auto-completing on the use. Otherwise complete in-world as before.
+            CompleteMissionOrAwaitTurnIn(conn, character, quest, objective);
         }
     }
 
@@ -895,11 +1038,89 @@ public static class NpcInteractHandler
         // 0x2071 New triggers CVOGJournal_RefreshUI (requires client+0xE98 — map 707 stage3 sets UsingVehicle=false).
         SendObjectiveState(conn, character, quest, MissionObjectiveState.New);
 
+        // v306: grant any GiveItemOnStart quest item (e.g. mission 3979 -> GPS Unit into the Mission tab).
+        GrantQuestDeliverItems(conn, character, quest);
+
         MissionSyncLogger.Log(
             "NpcInteract: granted mission {0} after MissionDialogResponse",
             missionId);
 
         // Prereq journal entry should already be cleared by 0x2070 at turn-in (CVOGMission_Finish).
+    }
+
+    /// <summary>v306: grant the mission/quest items for the quest's ACTIVE objective's Deliver requirements that
+    /// have GiveItemOnStart=True (e.g. 3979 seq0 -> GPS Unit CBID 20045 -> Mission tab). Tracks the granted coids
+    /// on the quest for TakeItemAtEnd removal. reGrant=true first DestroyObjects any previously-tracked coids
+    /// (map re-entry: the client rebuilt its inventory, so re-grant fresh + drop stale ghosts). The client files
+    /// the item under the Mission tab by its clonebase class (def+0x38==4) — no server flag needed. Report:
+    /// data/re_reports/mission_inventory_re_report.md.</summary>
+    internal static void GrantQuestDeliverItems(TNLConnection conn, Character character, CharacterQuest quest, bool reGrant = false)
+    {
+        var mission = AssetManager.Instance.GetMission(quest.MissionId);
+        if (mission == null
+            || !mission.Objectives.TryGetValue(quest.ActiveObjectiveSequence, out var objective))
+        {
+            return;
+        }
+
+        var giveItems = objective.Requirements
+            .OfType<ObjectiveRequirementDeliver>()
+            .Where(d => d.GiveItemOnStart && d.ItemCBID > 0)
+            .ToList();
+        if (giveItems.Count == 0)
+            return;
+
+        if (reGrant && quest.GrantedItemCoids.Count > 0)
+        {
+            foreach (var coid in quest.GrantedItemCoids)
+                conn.SendGamePacket(new DestroyObjectPacket(new TFID(coid, true)));
+            quest.GrantedItemCoids.Clear();
+        }
+        else if (quest.GrantedItemCoids.Count > 0)
+        {
+            return; // already granted this session; don't duplicate
+        }
+
+        foreach (var deliver in giveItems)
+        {
+            var count = Math.Max(1, deliver.NumToDeliver);
+            for (var i = 0; i < count; i++)
+            {
+                var coid = LootManager.Instance.GrantMissionItem(deliver.ItemCBID, character);
+                if (coid > 0)
+                    quest.GrantedItemCoids.Add(coid);
+            }
+            MissionSyncLogger.Log(
+                "NpcInteract: quest {0} GiveItemOnStart granted cbid={1} x{2} reGrant={3}",
+                quest.MissionId,
+                deliver.ItemCBID,
+                count,
+                reGrant);
+        }
+    }
+
+    /// <summary>v306: on a completing objective with a Deliver requirement flagged TakeItemAtEnd, consume the
+    /// quest's granted items (e.g. 3979 seq2 removes the GPS Unit). The client self-removes locally; the server
+    /// sends DestroyObject for the tracked coids to stay in sync + untracks them.</summary>
+    internal static void ConsumeQuestDeliverItems(TNLConnection conn, Character character, CharacterQuest quest, MissionObjective objective)
+    {
+        if (objective == null || quest.GrantedItemCoids.Count == 0)
+            return;
+
+        var takesItem = objective.Requirements
+            .OfType<ObjectiveRequirementDeliver>()
+            .Any(d => d.TakeItemAtEnd);
+        if (!takesItem)
+            return;
+
+        foreach (var coid in quest.GrantedItemCoids)
+            conn.SendGamePacket(new DestroyObjectPacket(new TFID(coid, true)));
+
+        MissionSyncLogger.Log(
+            "NpcInteract: quest {0} TakeItemAtEnd consumed {1} item(s)",
+            quest.MissionId,
+            quest.GrantedItemCoids.Count);
+        quest.GrantedItemCoids.Clear();
     }
 
     private static List<int> GetFollowUpOffers(Character character, int npcCbid, int completedMissionId)
@@ -1032,26 +1253,36 @@ public static class NpcInteractHandler
             // after the objective id in 0x2071 are per-slot floats (record+4/+8/+0xc/+0x10), keyed by
             // the objective id; bitmask 0 = pure direct write (no condition re-evaluation that could
             // recompute the slot from a zero delivered-count for NumToDeliver=0 turn-ins).
-            var slot = deliver.FirstStateSlot;
-            if (slot >= ObjectiveStatePacket.SlotCount)
-                continue;
-
             var completePacket = new ObjectiveStatePacket
             {
                 ObjectiveBitmask = 0u,
                 MissionId = objective.ObjectiveId,
                 UseSlotProgress = true,
             };
-            completePacket.SlotProgress[slot] = 1.0f;
+
+            // v303 SLOT-STOMP FIX: the client's 0x2071 handler (@0x809460) overwrites ALL FOUR record slots
+            // from the packet on EVERY message (no merge). An objective's requirements share ONE state record
+            // (keyed by objId) on DISTINCT slots, so a deliver-ONLY packet ZEROES any sibling slot the player
+            // already satisfied — Final Exam 3037 seq1's Patrol slot (set at the waypoint by HandleAutoPatrol)
+            // got wiped back to 0, so Patrol::IsCompleted @0x60e0f0 read 0 -> IsObjectiveReadyToComplete
+            // @0x52a020 failed -> the red in-progress text instead of the completion panel (+ the waypoint
+            // arrow returned on X). Fill EVERY requirement's slot so no satisfied sibling is stomped: at
+            // turn-in the whole objective is being completed, and 1.0 clears both Patrol's threshold
+            // (patrolPointCount*laps=1) and Deliver's slot>0 gate.
+            foreach (var req in objective.Requirements)
+            {
+                if (req.FirstStateSlot < ObjectiveStatePacket.SlotCount)
+                    completePacket.SlotProgress[req.FirstStateSlot] = 1.0f;
+            }
 
             quest.ObjectiveProgress[seq] = quest.ObjectiveMax[seq];
             conn.SendGamePacket(completePacket);
             MissionSyncLogger.Log(
-                "NpcInteract: pre-dialog deliver-complete mission={0} (objId={1}) seq={2} slot={3} progress=1.0",
+                "NpcInteract: pre-dialog turn-in-ready mission={0} (objId={1}) seq={2} reqSlots=[{3}] all=1.0",
                 missionId,
                 objective.ObjectiveId,
                 seq,
-                slot);
+                string.Join(",", objective.Requirements.Select(r => r.FirstStateSlot)));
         }
     }
 
@@ -1107,67 +1338,104 @@ public static class NpcInteractHandler
             return;
         }
 
-        if (objective.XP > 0)
+        // v305: real mission XP + credit (Clink) grant. The turn-in reward is INDEX-DRIVEN (objective.XP/Credits
+        // are 0 for turn-in objectives) — computed from the objective's XPIndex/CreditsIndex through the quest
+        // level tables (adopted from SCAR's ExperienceService via MissionRewardCalculator; Default* fallbacks
+        // reproduce retail values with no wad tables). Apply to persistent Stats + push the ABSOLUTE stat
+        // snapshot (0x2017), NOT a GiveCredits/GiveXP delta — the client already applied its own local
+        // CompleteObjective XP VFX, so a delta would double-count. Final Exam 3037 seq1 -> 8 Clink + 675 XP.
+        if (character.Stats != null)
         {
-            conn.SendGamePacket(new GiveXPPacket { Amount = objective.XP });
-            MissionSyncLogger.Log(
-                "NpcInteract: GiveXP(0x205F) mission={0} amount={1}",
-                quest.MissionId,
-                objective.XP);
+            var xp = Experience.MissionRewardCalculator.ComputeMissionXp(mission, objective);
+            var credits = Experience.MissionRewardCalculator.ComputeMissionCredits(mission, objective);
+            if (xp > 0 || credits > 0)
+            {
+                if (xp > 0)
+                    character.Stats.Experience += xp;
+                if (credits > 0)
+                    character.Stats.Currency += credits;
+
+                character.SaveStats();
+                conn.SendGamePacket(character.BuildStatsPacket());
+                MissionSyncLogger.Log(
+                    "NpcInteract: mission {0} completion reward xp={1} clink={2} (absolute 0x2017)",
+                    quest.MissionId,
+                    xp,
+                    credits);
+            }
         }
 
-        if (objective.Credits > 0)
+        // Grant the reward ITEM silently into cargo. The retail "Select A Reward" picker is retired from the
+        // turn-in path (see SendNpcMissionDialog) — grant the first reward item directly (all single-reward and
+        // identical-choice missions are correct; multi-distinct-choice is deferred to the picker subproject).
+        if (mission.Item != null)
         {
-            conn.SendGamePacket(new GiveCreditsPacket { Amount = objective.Credits });
-            MissionSyncLogger.Log(
-                "NpcInteract: GiveCredits(0x205E) mission={0} amount={1}",
-                quest.MissionId,
-                objective.Credits);
+            var rewardCbid = mission.Item.FirstOrDefault(c => c > 0);
+            if (rewardCbid > 0)
+            {
+                LootManager.Instance.AutoLootItem(rewardCbid, character);
+                MissionSyncLogger.Log(
+                    "NpcInteract: granted reward item cbid={0} mission={1}",
+                    rewardCbid,
+                    quest.MissionId);
+            }
         }
     }
 
-    private static int[] BuildMissionDialogItemCoids(int missionId, byte activeSeq = 0)
+    /// <summary>
+    /// v300 reward picker: instantiates the mission's reward items as sector clone-object CANDIDATES (so the
+    /// client's mission-complete "Select a Reward" picker can Fetch them by coid) and returns the 8-dword
+    /// reward-slot array the 0x206D dialog carries. RE (CVOGCharacter DecodePacket / CDlgNPC::SetItems @0x8aa760):
+    /// the 8 dwords are 4 reward slots; reward i occupies pair {2i,2i+1} = {coid.low, coid.high=0}. The client
+    /// Fetch does a FULL int64 compare against the registered {coid,0}, so high MUST be 0 (not a duplicate low).
+    /// Empty slots stay {-1,-1} (Fetch's (low&amp;high)==-1 guard rejects them). The valid-fetch count then drives
+    /// the title: 0="Mission Complete!", 1="Your Reward:", &gt;=2="Select A Reward:". Replaces the old builder that
+    /// stuffed raw CBIDs/template ids into the slots (never Fetchable → picker never rendered).
+    /// </summary>
+    private static int[] BuildMissionDialogRewardSlots(TNLConnection conn, Character character, int missionId)
     {
-        // Client 0x206D initializes unset slots to 0xFFFFFFFF before ApplyDialogContext; zeros wipe
-        // char+0x508 node+0x18 dialog vars seeded by GiveMission (Ghidra FUN_0052c700).
-        var coids = new int[NpcMissionDialogPacket.ItemCoidSlots];
-        Array.Fill(coids, -1);
+        var slots = new int[NpcMissionDialogPacket.ItemCoidSlots];
+        Array.Fill(slots, -1);
+
         var mission = AssetManager.Instance.GetMission(missionId);
-        if (mission == null)
-            return coids;
+        if (mission?.Item == null)
+            return slots;
 
-        var slot = 0;
-        if (mission.ItemTemplate != null)
+        var slotIndex = 0;
+        foreach (var cbid in mission.Item)
         {
-            foreach (var templateId in mission.ItemTemplate)
-            {
-                if (templateId <= 0 || slot >= coids.Length)
-                    continue;
+            if (slotIndex >= NpcMissionDialogPacket.ItemCoidSlots / 2) // 4 reward slots
+                break;
+            if (cbid <= 0)
+                continue;
 
-                coids[slot++] = templateId;
-            }
+            var coid = LootManager.Instance.CreateRewardCandidate(cbid, character);
+            if (coid <= 0)
+                continue;
+
+            conn.OpenDialogRewardCoids.Add(coid);
+            slots[slotIndex * 2] = (int)(coid & 0xFFFFFFFF); // pair low = coid low
+            slots[slotIndex * 2 + 1] = 0;                    // pair high = 0 (client matches full int64 {coid,0})
+            slotIndex++;
         }
 
-        if (mission.Item != null)
+        return slots;
+    }
+
+    /// <summary>v300: deletes the reward CANDIDATE clone-objects created for the last-opened mission dialog
+    /// (removes from the map + DestroyObject to the client) so they don't leak in the sector clone list.</summary>
+    internal static void ClearOpenDialogRewardCandidates(TNLConnection conn)
+    {
+        if (conn == null || conn.OpenDialogRewardCoids.Count == 0)
+            return;
+
+        var map = conn.CurrentCharacter?.Map;
+        foreach (var coid in conn.OpenDialogRewardCoids)
         {
-            foreach (var itemId in mission.Item)
-            {
-                if (itemId <= 0 || slot >= coids.Length)
-                    continue;
-
-                coids[slot++] = itemId;
-            }
+            map?.GetObjectByCoid(coid)?.SetMap(null);
+            conn.SendGamePacket(new DestroyObjectPacket(new TFID(coid, false)));
         }
-
-        if (slot == 0
-            && mission.Objectives.TryGetValue(activeSeq, out var objective)
-            && objective.Credits > 0
-            && slot < coids.Length)
-        {
-            coids[slot++] = objective.Credits;
-        }
-
-        return coids;
+        conn.OpenDialogRewardCoids.Clear();
     }
 
     internal static void SendDelayedTurnInDialog(
@@ -1195,18 +1463,20 @@ public static class NpcInteractHandler
             NpcTfid = npcTfid
         };
 
+        // v305: reward-picker RETIRED from the turn-in path (adopting SCAR's picker-free model). We do NOT
+        // populate the 0x206D reward slots: putting ANY coid there arms the client's has-rewards gate, which
+        // renders "Select A Reward" and blocks Complete until a selection — and our sector-clone reward
+        // candidates never resolved in the client's SetItems Fetch @0x8aa760, leaving an EMPTY field =>
+        // "select a reward first" SOFTLOCK. Empty slots (all -1) => no picker, no gate, Complete works
+        // immediately; the reward ITEM is granted silently in SendMissionRewards (AutoLootItem). The true
+        // retail picker is deferred to a live-debugger Fetch-capture subproject. See data/re_reports/
+        // scar_master_mission_comparison.md.
         var packetIds = new List<int>();
         foreach (var missionId in missionIds)
         {
-            var activeSeq = character.CurrentQuests
-                .FirstOrDefault(q => q.MissionId == missionId)
-                ?.ActiveObjectiveSequence ?? (byte)0;
-            var itemCoids = BuildMissionDialogItemCoids(missionId, activeSeq);
-
             foreach (var packetId in BuildNpcMissionDialogPacketIds(missionId))
             {
                 packet.MissionIds.Add(packetId);
-                packet.MissionItemCoids.Add(itemCoids);
                 packetIds.Add(packetId);
             }
         }

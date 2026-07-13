@@ -126,11 +126,49 @@ public partial class TNLConnection : GhostConnection
         NetEvent.ImplementNetEvent(out RPCMsgNonGuaranteedFragmented.DynClassRep,     "RPC_TNLConnection_rpcMsgNonGuaranteedFragmented",     NetClassMask.NetClassGroupGameMask, 0);
     }
 
+    // Sector ghost pose is ~500 bits per vehicle; TNL's default remote rates (~2500 B/s, ~96ms) starve
+    // multi-object pose streams (each ghost gets a pack every few packets → the ~250-500ms "skip-forward"
+    // cadence, and on a busy map the backed-up send queue becomes the >5000ms-ping / "Lost connection" stall
+    // seen on Back Range). Floor the send rate while ghosting (ComputeNegotiatedRate). Adopted from SCAR
+    // (floppy feature/npc-ai) — see data/re_reports/scar_fork_comparison.md.
+    public const uint SectorGhostMinSendBandwidth = 20000;
+    public const uint SectorGhostMaxSendPeriodMs = 50;
+
     public TNLConnection()
     {
         SetFixedRateParameters(50, 50, 40000, 40000);
-        SetPingTimeouts(700000, 6); // 100x timeout window for debugging (700 seconds)
+        SetPingTimeouts(7000, 6);
     }
+
+    /// <summary>
+    /// After client rate negotiation, keep a send-rate floor whenever this connection ghosts (sector). The
+    /// remote's default MaxRecvBandwidth (~2500 B/s) otherwise caps us to ~240 B/packet, so only a few ghost
+    /// poses fit per packet and multi-object streams starve (the Back Range ping stall). Cap the period at 50ms
+    /// and floor the packet size to SectorGhostMinSendBandwidth × period.
+    /// </summary>
+    protected override void ComputeNegotiatedRate()
+    {
+        base.ComputeNegotiatedRate();
+
+        if (!DoesGhostFrom())
+            return;
+
+        if (CurrentPacketSendPeriod > SectorGhostMaxSendPeriodMs)
+            CurrentPacketSendPeriod = SectorGhostMaxSendPeriodMs;
+
+        var flooredSize = (uint)(SectorGhostMinSendBandwidth * CurrentPacketSendPeriod * 0.001f);
+        if (flooredSize > MaxPacketDataSize)
+            flooredSize = MaxPacketDataSize;
+
+        if (CurrentPacketSendSize < flooredSize)
+            CurrentPacketSendSize = flooredSize;
+    }
+
+    /// <summary>Negotiated send period (ms) after the ghost floor — diagnostics.</summary>
+    public uint NegotiatedPacketSendPeriodMs => CurrentPacketSendPeriod;
+
+    /// <summary>Negotiated max payload bytes per data packet after the ghost floor — diagnostics.</summary>
+    public uint NegotiatedPacketSendSizeBytes => CurrentPacketSendSize;
 
     ~TNLConnection()
     {
@@ -683,7 +721,13 @@ public partial class TNLConnection : GhostConnection
         {
             SetGhostTo(false);
             SetGhostFrom(true);
+            // Re-apply the rate floor now that DoesGhostFrom() is true (the ctor negotiated without ghost).
+            SetFixedRateParameters(50, 50, 40000, 40000);
             ActivateGhosting();
+            Logger.WriteLog(LogType.Network,
+                "Sector ghost rates: period={0}ms packetSize={1}B (floor bw={2} B/s period<={3}ms)",
+                NegotiatedPacketSendPeriodMs, NegotiatedPacketSendSizeBytes,
+                SectorGhostMinSendBandwidth, SectorGhostMaxSendPeriodMs);
         }
 
         Logger.WriteLog(LogType.Network, $"Client ({PlayerCoid}) connected from {GetNetAddressString()}");

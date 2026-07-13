@@ -288,7 +288,11 @@ public abstract class ClonedObjectBase
                 return new Weapon();
 
             case CloneBaseObjectType.Item:
-                // Item types use SimpleObject with GraphicsObjectType.Graphics
+            case CloneBaseObjectType.QuestObject:
+                // Item + QuestObject use SimpleObject with GraphicsObjectType.Graphics. QuestObject (class 4) is
+                // the client's Mission-tab item class (e.g. mission 3979's GPS Unit CBID 20045); its clonebase
+                // parses as a plain CloneBaseObject (WADLoader), so SimpleObject.LoadCloneBase handles it. Without
+                // this case GrantMissionItem/AutoLootItem fail to instantiate any quest item. (v307)
                 return new SimpleObject(GraphicsObjectType.Graphics);
 
             default:
