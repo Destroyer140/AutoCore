@@ -226,6 +226,11 @@ public partial class Character : Creature
 
         LoadExplorations(context);
 
+        // Load persisted mission state only when entering the world, not for the character-select
+        // display (matches SCAR: character selection never populates CurrentQuests).
+        if (!isInCharacterSelection)
+            LoadMissions(context);
+
         // TODO: set up stuff, fields, baseclasses, etc
 
         return true;

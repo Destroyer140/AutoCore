@@ -607,7 +607,7 @@ public class RespawnManagerTests
     }
 
     [TestMethod]
-    public void TryRespawnInSector_UnexpectedCoid_StillSucceeds()
+    public void TryRespawnInSector_SpoofedCoid_IsRejected()
     {
         var map = CreateMap(94, new Vector4(0, 0, 0, 0));
         var character = CreateCharacterWithVehicle(210, 211);
@@ -615,7 +615,10 @@ public class RespawnManagerTests
         character.CurrentVehicle.SetMap(map);
         character.SetLastRepairStation(1, 94, new Vector3(1f, 1f, 1f), Quaternion.Default);
 
-        Assert.IsTrue(RespawnManager.Instance.TryRespawnInSector(character, 999999L, out _));
+        // A COID belonging to neither the character nor the current vehicle is a spoof (SCAR dba5ca1):
+        // the respawn is now rejected rather than silently succeeding on a log.
+        Assert.IsFalse(RespawnManager.Instance.TryRespawnInSector(character, 999999L, out var reason));
+        Assert.IsTrue(reason.Contains("does not belong"));
     }
 
     [TestMethod]

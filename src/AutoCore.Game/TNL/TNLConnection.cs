@@ -752,6 +752,7 @@ public partial class TNLConnection : GhostConnection
             // Drop living entities from the global registry before clearing the connection
             // binding so reconnect loads a fresh character/vehicle (SS-03).
             ObjectManager.Instance.UnregisterCharacterSession(CurrentCharacter);
+            MissionPersistence.Instance.FlushPending(); // drain any pending mission writes before the session ends
             CurrentCharacter = null;
         }
 

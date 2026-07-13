@@ -12,6 +12,8 @@ public class CharContext : DbContext
     public DbSet<CharacterData> Characters { get; set; }
     public DbSet<CharacterStats> CharacterStats { get; set; }
     public DbSet<CharacterExploration> CharacterExplorations { get; set; }
+    public DbSet<CharacterQuestData> CharacterQuests { get; set; }
+    public DbSet<CharacterCompletedMissionData> CharacterCompletedMissions { get; set; }
     public DbSet<CharacterSocial> CharacterSocials { get; set; }
     public DbSet<VehicleData> Vehicles { get; set; }
     public DbSet<Clan> Clans { get; set; }
@@ -57,6 +59,29 @@ public class CharContext : DbContext
                 ResearchPoints SMALLINT NOT NULL DEFAULT 0
             )");
 
+        // Mission-persistence tables (adopted from SCAR). SQLite-compatible: BIGINT/INT/SMALLINT all take
+        // INTEGER affinity, LONGBLOB -> BLOB, and MySQL's inline "KEY x (col)" becomes a separate CREATE
+        // INDEX. No legacy-compatibility migration — our tree never had character_quest/character_completed_mission.
+        context.Database.ExecuteSqlRaw(
+            @"CREATE TABLE IF NOT EXISTS character_mission (
+                CharacterCoid BIGINT NOT NULL,
+                MissionId INT NOT NULL,
+                ActiveObjectiveSequence SMALLINT NOT NULL DEFAULT 0,
+                State SMALLINT NOT NULL DEFAULT 0,
+                ObjectiveProgress BLOB NULL,
+                PRIMARY KEY (CharacterCoid, MissionId)
+            )");
+        context.Database.ExecuteSqlRaw(
+            "CREATE INDEX IF NOT EXISTS IX_character_mission_CharacterCoid ON character_mission (CharacterCoid)");
+        context.Database.ExecuteSqlRaw(
+            @"CREATE TABLE IF NOT EXISTS character_mission_completed (
+                CharacterCoid BIGINT NOT NULL,
+                MissionId INT NOT NULL,
+                PRIMARY KEY (CharacterCoid, MissionId)
+            )");
+        context.Database.ExecuteSqlRaw(
+            "CREATE INDEX IF NOT EXISTS IX_character_mission_completed_CharacterCoid ON character_mission_completed (CharacterCoid)");
+
         // simple_object.Coid is the single source of every character/vehicle/module identity we mint
         // (see CharacterSelectionManager.CreateNewCharacter). Its raw AUTOINCREMENT sequence started
         // at 1, so freshly created characters land on small coids (e.g. 169-175) that can collide with
@@ -82,6 +107,8 @@ public class CharContext : DbContext
         base.OnModelCreating(modelBuilder);
 
         modelBuilder.Entity<CharacterExploration>().HasKey(ce => new { ce.CharacterCoid, ce.ContinentId });
+        modelBuilder.Entity<CharacterQuestData>().HasKey(cq => new { cq.CharacterCoid, cq.MissionId });
+        modelBuilder.Entity<CharacterCompletedMissionData>().HasKey(cm => new { cm.CharacterCoid, cm.MissionId });
         modelBuilder.Entity<CharacterSocial>().HasKey(cs => new { cs.CharacterCoid, cs.TargetCoid });
         modelBuilder.Entity<ClanMember>().HasKey(cm => new { cm.ClanId, cm.CharacterCoid });
     }

@@ -652,6 +652,7 @@ public static class NpcInteractHandler
             SendObjectiveState(conn, character, quest, MissionObjectiveState.Update);
             quest.ActiveObjectiveSequence = remaining[0].Sequence;
             SendObjectiveState(conn, character, quest, MissionObjectiveState.New);
+            MissionPersistence.Instance.OnQuestChanged(character, quest); // persist mid-mission advance
             return true;
         }
 
@@ -1029,6 +1030,7 @@ public static class NpcInteractHandler
         var quest = new CharacterQuest(missionId, 0);
         quest.PopulateFromAssets();
         character.CurrentQuests.Add(quest);
+        MissionPersistence.Instance.OnQuestChanged(character, quest); // persist the accepted mission
 
         Logger.WriteLog(LogType.Debug,
             "NpcInteract: granted mission {0} to {1} via dialog",
@@ -1291,6 +1293,10 @@ public static class NpcInteractHandler
         Character character,
         CharacterQuest quest)
     {
+        // Persist completion (drops the active-mission row, inserts the completed-mission row). This is
+        // the single funnel every NPC completion path calls, so one hook covers them all.
+        MissionPersistence.Instance.OnMissionCompleted(character.ObjectId.Coid, quest.MissionId);
+
         var finishObjectiveId = 0;
         var mission = AssetManager.Instance.GetMission(quest.MissionId);
         if (mission != null

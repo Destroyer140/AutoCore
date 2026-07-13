@@ -425,6 +425,7 @@ public class Reaction : ClonedObjectBase
         var quest = new CharacterQuest(missionId, 0);
         quest.PopulateFromAssets();
         character.CurrentQuests.Add(quest);
+        MissionPersistence.Instance.OnQuestChanged(character, quest); // persist the accepted mission
         Logger.WriteLog(LogType.Debug,
             "GiveMission: tracked mission {0} on server for {1}",
             missionId,
@@ -469,6 +470,7 @@ public class Reaction : ClonedObjectBase
             Logger.WriteLog(LogType.Debug,
                 "CompleteObjective reaction {0}: mission={1} obj={2} -> seq {3} (server mirror, no opcode)",
                 Template.COID, mission.Id, objectiveId, quest.ActiveObjectiveSequence);
+            MissionPersistence.Instance.OnQuestChanged(character, quest); // persist advance
         }
         else
         {
@@ -476,6 +478,7 @@ public class Reaction : ClonedObjectBase
             if (!character.CompletedMissionIds.Contains(quest.MissionId))
                 character.CompletedMissionIds.Add(quest.MissionId);
             character.CurrentQuests.Remove(quest);
+            MissionPersistence.Instance.OnMissionCompleted(character.ObjectId.Coid, quest.MissionId); // persist completion
             Logger.WriteLog(LogType.Debug,
                 "CompleteObjective reaction {0}: mission={1} obj={2} COMPLETED mission (server mirror, no opcode)",
                 Template.COID, mission.Id, objectiveId);
