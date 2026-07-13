@@ -63,18 +63,10 @@ public class Trigger : GraphicsObject
         if (activator.Position.DistSq(Position) > Scale * Scale)
             return false;
 
-        if (Template.Conditions.Count > 0)
-        {
-            foreach (var condition in Template.Conditions)
-            {
-                var conditionSatisfied = condition.Check(activator);
-                if (conditionSatisfied && !Template.AllConditionsNeeded)
-                    break;
-
-                if (!conditionSatisfied && Template.AllConditionsNeeded)
-                    return false;
-            }
-        }
+        // Same any-of / all-of evaluation as ConditionsPass (which correctly rejects an any-of trigger
+        // when none of its conditions are satisfied — the old inline loop fell through to true here).
+        if (!ConditionsPass(activator))
+            return false;
 
         return true;
     }
@@ -108,7 +100,9 @@ public class Trigger : GraphicsObject
                 return false;
         }
 
-        return true;
+        // Reached the end with no early-out. AllConditionsNeeded: every condition passed -> true.
+        // Any-of (AllConditionsNeeded=false): none were satisfied above -> false.
+        return Template.AllConditionsNeeded;
     }
 }
 

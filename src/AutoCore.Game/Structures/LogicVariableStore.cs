@@ -13,11 +13,13 @@ using AutoCore.Game.Map;
 /// FUN_005afd40):
 ///   Type 0  = plain constant/flag — a mutable float (constants never change; flags are written by
 ///             VariableSet reactions). Seeded from InitialValue.
-///   Type 9  = "has completed mission &lt;Value&gt;"  -> 1.0 / 0.0
-///   Type 11 = "has active mission &lt;Value&gt;"     -> 1.0 / 0.0  (e.g. var2 = mission 3032 active)
-///   Type 12 = "has active objective &lt;Value&gt;"   -> 1.0 / 0.0
-/// Other (computed) types fall back to the stored/initial value for now (not needed by the tutorial
-/// gates; extend as required).
+///   Type 7  = player vehicle (or on-foot character) health percent 0..1 — repair-pad / SCAB gates.
+///   Type 9  = "has completed mission &lt;Value&gt;"   -> 1.0 / 0.0
+///   Type 10 = "has completed objective &lt;Value&gt;" -> 1.0 / 0.0  (client FUN_0052c9d0: parent mission
+///             completed, OR the mission is active and the player's active objective sequence is past it)
+///   Type 11 = "has active mission &lt;Value&gt;"      -> 1.0 / 0.0  (e.g. var2 = mission 3032 active)
+///   Type 12 = "has active objective &lt;Value&gt;"    -> 1.0 / 0.0
+/// Other (computed) types fall back to the stored/initial value for now (extend as required).
 ///
 /// Conditions compare two variables: var[LeftId] OP var[RightId] (both are ids). MapData.Variables is
 /// shared/read-only across players, so mutable (Type 0) values live here per character.
@@ -26,6 +28,15 @@ public class LogicVariableStore
 {
     private const float True = 1.0f;
     private const float False = 0.0f;
+
+    // Client-verified logic-variable types (CVOGVariable evaluator FUN_005afd40). Adopted from SCAR's
+    // named-constant set; Type 10 (has-completed-objective, FUN_0052c9d0) is new to our tree.
+    public const byte TypeConstant = 0;
+    public const byte TypePlayerHealthPercent = 7;
+    public const byte TypeHasCompletedMission = 9;
+    public const byte TypeHasCompletedObjective = 10;
+    public const byte TypeHasActiveMission = 11;
+    public const byte TypeHasActiveObjective = 12;
 
     public SectorMap Map { get; }
 
@@ -48,40 +59,45 @@ public class LogicVariableStore
 
         switch (def.Type)
         {
-            case 9: // has completed mission <Value>
+            case TypeHasCompletedMission:
                 return _character.CompletedMissionIds.Contains((int)def.Value) ? True : False;
 
-            case 11: // has active mission <Value>
+            case TypeHasCompletedObjective:
+                return HasCompletedObjective((int)def.Value) ? True : False;
+
+            case TypeHasActiveMission:
                 return _character.CurrentQuests.Any(q => q.MissionId == (int)def.Value) ? True : False;
 
-            case 12: // has active objective <Value>
+            case TypeHasActiveObjective:
                 return HasActiveObjective((int)def.Value) ? True : False;
 
-            case 7: // player health percent (e.g. var[64] 'l1_playerhealth_percent') — the driver's vehicle
-                    // HP/MaxHP as a 0..1 float. Used by the SCAB-field / repair-pad missions ("repair your vehicle
-                    // at a SCAB field"): the pad trigger fires CompleteObjective only when this == 1 (full health).
-                    // Without it the var stayed at its init 0 and the objective could never complete.
+            case TypePlayerHealthPercent:
+                // The driver's vehicle HP/MaxHP as a 0..1 float (repair-pad / SCAB-field missions fire
+                // CompleteObjective only when this == 1). See HealthPercent().
                 return HealthPercent();
 
-            case 0: // constant / flag
+            case TypeConstant:
             default:
                 return _values.TryGetValue(id, out var v) ? v : def.InitialValue;
         }
     }
 
-    /// <summary>The player's current vehicle HP as a fraction of max (0..1); 1.0 if there's no vehicle or max HP
-    /// is unknown, so a "health == 100%" gate still passes for an undamaged/uninitialized player.</summary>
+    /// <summary>The driven vehicle's current HP as a fraction of max (0..1); falls back to the on-foot
+    /// character when there is no vehicle (SCAR's target resolution — a repair-pad gate can fire while
+    /// the activator is on foot). Returns 1.0 when there is no target or max HP is unknown/zero, so a
+    /// "health == 100%" gate still passes for an undamaged/uninitialized player: retail client
+    /// DoSpecialFetch @0x005afd40 case 7 defaults its accumulator to 1.0 when GetMaximumHP()==0.</summary>
     private float HealthPercent()
     {
-        var veh = _character?.CurrentVehicle;
-        if (veh == null)
+        var target = (ClonedObjectBase)_character?.CurrentVehicle ?? _character;
+        if (target == null)
             return True;
 
-        var max = veh.GetMaximumHP();
+        var max = target.GetMaximumHP();
         if (max <= 0)
             return True;
 
-        var pct = (float)veh.GetCurrentHP() / max;
+        var pct = (float)target.GetCurrentHP() / max;
         return pct < 0f ? 0f : (pct > 1f ? 1f : pct);
     }
 
@@ -101,6 +117,40 @@ public class LogicVariableStore
             {
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    /// <summary>Client FUN_0052c9d0: an objective is "completed" if its parent mission is completed, or the
+    /// mission is active and the player's active objective sequence is strictly past the target's sequence
+    /// (advanced beyond it). Resolves the mission + target sequence from the asset DB.</summary>
+    private bool HasCompletedObjective(int objectiveId)
+    {
+        var mission = AssetManager.Instance.GetMissionByObjectiveId(objectiveId);
+        if (mission == null)
+            return false;
+
+        if (_character.CompletedMissionIds.Contains(mission.Id))
+            return true;
+
+        var targetSequence = -1;
+        foreach (var objective in mission.Objectives.Values)
+        {
+            if (objective.ObjectiveId == objectiveId)
+            {
+                targetSequence = objective.Sequence;
+                break;
+            }
+        }
+
+        if (targetSequence < 0)
+            return false;
+
+        foreach (var quest in _character.CurrentQuests)
+        {
+            if (quest.MissionId == mission.Id && targetSequence < quest.ActiveObjectiveSequence)
+                return true;
         }
 
         return false;

@@ -322,8 +322,13 @@ public class GhostVehicle : GhostObject
             stream.Write(parentVehicle.AngularVelocity.Y);
             stream.Write(parentVehicle.AngularVelocity.Z);
 
-            stream.Write((byte)parentVehicle.VehicleFlags);
+            // Firing MUST be byte #1, VehicleFlags byte #2. The client unpack (GhostVehicle::unpackUpdate
+            // @0x005F7720) reads the first flag byte as the weapon-hardpoint enable set (drives the SetFiring
+            // loop over the +0x260 weapons) and the second byte as handbrake(bit0)/corpse(bit2). Writing
+            // VehicleFlags first mis-delivered Firing&1 (the front-fire bit) into the +0x61C handbrake input
+            // (calcWheelTorque @0x00598040 then halves rear torque) — path NPCs "drove with the brakes on".
             stream.Write(parentVehicle.Firing);
+            stream.Write((byte)parentVehicle.VehicleFlags);
 
             stream.WriteSignedFloat(parentVehicle.Acceleration, 6);
             stream.WriteSignedFloat(parentVehicle.Steering, 6);
