@@ -298,28 +298,44 @@ public class SectorMap
 
     public void EnterMap(ClonedObjectBase clonedObject)
     {
+        // Idempotent entry: a re-enter/reconnect desync must not crash the tick. No-op if already
+        // present (SCAR 4d9dcd6) — guarding first also avoids double-adding to Triggers/Reactions.
+        if (Objects.ContainsKey(clonedObject.ObjectId))
+        {
+            Logger.WriteLog(LogType.Error,
+                "SectorMap {0}: EnterMap ignoring object coid={1}; already on the map",
+                ContinentId, clonedObject.ObjectId?.Coid ?? -1);
+            return;
+        }
+
         if (clonedObject is Trigger trigger)
             Triggers.Add(trigger.ObjectId, trigger);
 
         if (clonedObject is Reaction reaction)
             Reactions.Add(reaction.ObjectId, reaction);
 
-        if (Objects.ContainsKey(clonedObject.ObjectId))
-            throw new InvalidOperationException("This object is already on the map!");
-
         Objects.Add(clonedObject.ObjectId, clonedObject);
     }
 
     public void LeaveMap(ClonedObjectBase clonedObject)
     {
+        // Idempotent teardown: an object whose Map still points here but which is no longer in Objects
+        // (e.g. dropped by a world reset under PlayerCount drift) is already in the desired state. Never
+        // throw — a throw here propagates through SetMap -> EndCharacterSession -> OnConnectionTerminated
+        // into the MainLoop tick and aborts the rest of the disconnect teardown (SCAR 4d9dcd6).
+        if (!Objects.ContainsKey(clonedObject.ObjectId))
+        {
+            Logger.WriteLog(LogType.Error,
+                "SectorMap {0}: LeaveMap ignoring object coid={1}; not on the map (already removed)",
+                ContinentId, clonedObject.ObjectId?.Coid ?? -1);
+            return;
+        }
+
         if (clonedObject is Trigger trigger)
             Triggers.Remove(trigger.ObjectId);
 
         if (clonedObject is Reaction reaction)
             Reactions.Remove(reaction.ObjectId);
-
-        if (!Objects.ContainsKey(clonedObject.ObjectId))
-            throw new InvalidOperationException("This object is not on the map!");
 
         Objects.Remove(clonedObject.ObjectId);
 
