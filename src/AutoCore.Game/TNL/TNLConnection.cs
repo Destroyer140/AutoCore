@@ -753,6 +753,7 @@ public partial class TNLConnection : GhostConnection
             // binding so reconnect loads a fresh character/vehicle (SS-03).
             ObjectManager.Instance.UnregisterCharacterSession(CurrentCharacter);
             MissionPersistence.Instance.FlushPending(); // drain any pending mission writes before the session ends
+            CargoPersistence.Save(CurrentCharacter); // snapshot cargo so it survives relog
             CurrentCharacter = null;
         }
 

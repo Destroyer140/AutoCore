@@ -676,6 +676,12 @@ public partial class TNLConnection
         foreach (var quest in character.CurrentQuests)
             NpcInteractHandler.GrantQuestDeliverItems(this, character, quest, reGrant: true);
 
+        // Cargo persistence: re-instance + re-emit the character's cargo on map entry (same once-per-entry
+        // window as the mission-item re-emit). Restores from DB on a fresh login; re-instances the in-memory
+        // grid with fresh coids on a transition — the client rebuilds its inventory per map, so without this
+        // cargo appears wiped after a transition and empty after a relog.
+        CargoPersistence.RestoreOnEntry(character);
+
         MissionSyncLogger.Log(
             "MissionSync DONE char={0} reason={1} build={2}",
             character.Name,

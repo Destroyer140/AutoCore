@@ -186,6 +186,14 @@ public class CargoGrid
         return _items.Remove(item);
     }
 
+    /// <summary>Empty the grid (server-side). Used by cargo persistence to rebuild from a snapshot on
+    /// map entry (the client rebuilds its own inventory per map, so stale coids must be re-instanced).</summary>
+    public void Clear()
+    {
+        _items.Clear();
+        _order.Clear();
+    }
+
     /// <summary>Move an item to the tail of the placement order — mirrors the client re-adding it via
     /// InsertAtTail every time it is placed/dropped (grab removes it, drop re-appends it to the end).</summary>
     private void MoveToTail(SimpleObject item)

@@ -14,6 +14,7 @@ public class CharContext : DbContext
     public DbSet<CharacterExploration> CharacterExplorations { get; set; }
     public DbSet<CharacterQuestData> CharacterQuests { get; set; }
     public DbSet<CharacterCompletedMissionData> CharacterCompletedMissions { get; set; }
+    public DbSet<CharacterInventoryData> CharacterInventories { get; set; }
     public DbSet<CharacterSocial> CharacterSocials { get; set; }
     public DbSet<VehicleData> Vehicles { get; set; }
     public DbSet<Clan> Clans { get; set; }
@@ -82,6 +83,20 @@ public class CharContext : DbContext
         context.Database.ExecuteSqlRaw(
             "CREATE INDEX IF NOT EXISTS IX_character_mission_completed_CharacterCoid ON character_mission_completed (CharacterCoid)");
 
+        // Cargo persistence table (our CargoGrid snapshot). Coids are map-local + regenerated, so only
+        // CBID + grid cell + qty persist. SQLite AUTOINCREMENT requires exactly "INTEGER PRIMARY KEY".
+        context.Database.ExecuteSqlRaw(
+            @"CREATE TABLE IF NOT EXISTS character_inventory (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                CharacterCoid BIGINT NOT NULL,
+                Cbid INT NOT NULL,
+                Col INT NOT NULL,
+                Row INT NOT NULL,
+                Quantity INT NOT NULL DEFAULT 1
+            )");
+        context.Database.ExecuteSqlRaw(
+            "CREATE INDEX IF NOT EXISTS IX_character_inventory_CharacterCoid ON character_inventory (CharacterCoid)");
+
         // simple_object.Coid is the single source of every character/vehicle/module identity we mint
         // (see CharacterSelectionManager.CreateNewCharacter). Its raw AUTOINCREMENT sequence started
         // at 1, so freshly created characters land on small coids (e.g. 169-175) that can collide with
@@ -109,6 +124,7 @@ public class CharContext : DbContext
         modelBuilder.Entity<CharacterExploration>().HasKey(ce => new { ce.CharacterCoid, ce.ContinentId });
         modelBuilder.Entity<CharacterQuestData>().HasKey(cq => new { cq.CharacterCoid, cq.MissionId });
         modelBuilder.Entity<CharacterCompletedMissionData>().HasKey(cm => new { cm.CharacterCoid, cm.MissionId });
+        modelBuilder.Entity<CharacterInventoryData>().HasIndex(ci => ci.CharacterCoid);
         modelBuilder.Entity<CharacterSocial>().HasKey(cs => new { cs.CharacterCoid, cs.TargetCoid });
         modelBuilder.Entity<ClanMember>().HasKey(cm => new { cm.ClanId, cm.CharacterCoid });
     }
