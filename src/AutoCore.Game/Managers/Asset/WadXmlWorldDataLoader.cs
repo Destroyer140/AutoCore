@@ -5,6 +5,7 @@ using System.Xml.Linq;
 using AutoCore.Database.World.Models;
 using AutoCore.Game.Constants;
 using AutoCore.Game.EntityTemplates;
+using AutoCore.Game.Structures;
 using AutoCore.Utils;
 
 public static class WadXmlWorldDataLoader
@@ -348,6 +349,43 @@ public static class WadXmlWorldDataLoader
             }
 
             list.Add(new LootWeightEntry { CBIDLoot = cbidLoot, Weight = weight });
+        }
+
+        return dict;
+    }
+
+    /// <summary>
+    /// Loads wad.xml <c>tCreatureAI</c> rows (AIID -> AICode + val1..val20 tuning) into runtime
+    /// <see cref="CreatureAiProfile"/> rows keyed by AIID. Referenced by <c>CreatureSpecific.AIBehavior</c>.
+    /// Missing section = empty dict (safe: NPCs still get a basic AI). Copied from SCAR (NPC.md §10.7).
+    /// </summary>
+    public static IDictionary<int, CreatureAiProfile> LoadCreatureAiProfiles(string wadXmlPath)
+    {
+        var doc = XDocument.Load(wadXmlPath);
+        var section = doc.Descendants("tCreatureAI").FirstOrDefault();
+        if (section == null)
+            return new Dictionary<int, CreatureAiProfile>();
+
+        var dict = new Dictionary<int, CreatureAiProfile>();
+
+        foreach (var row in section.Elements("row"))
+        {
+            var aiId = GetInt(row, "AIID", defaultValue: -1);
+            if (aiId < 0)
+                continue;
+
+            var aiCode = GetInt(row, "AICode", defaultValue: 0);
+            var profile = new CreatureAiProfile
+            {
+                AiId = aiId,
+                AiCode = Enum.IsDefined(typeof(HBAICode), aiCode) ? (HBAICode)aiCode : HBAICode.Default,
+                DescInternal = GetString(row, "strDescInternal") ?? string.Empty,
+            };
+
+            for (var i = 0; i < profile.Vals.Length; i++)
+                profile.Vals[i] = GetFloat(row, $"val{i + 1}", defaultValue: 0);
+
+            dict[aiId] = profile;
         }
 
         return dict;

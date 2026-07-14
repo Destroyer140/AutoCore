@@ -8,6 +8,7 @@ using AutoCore.Game.Constants;
 using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Managers.Asset;
 using AutoCore.Game.Map;
+using AutoCore.Game.Structures;
 using AutoCore.Utils;
 using AutoCore.Utils.Memory;
 
@@ -425,6 +426,38 @@ public class AssetManager : Singleton<AssetManager>
     /// <summary>Look up a tVehicleTemplate row by template index (e.g. 580 = Gunny's Final-Exam car), or null.</summary>
     public VehicleTemplate GetVehicleTemplate(int templateId)
         => VehicleTemplates.TryGetValue(templateId, out var t) ? t : null;
+
+    // tCreatureAI profiles (NPC-AI behavior tuning: CreatureSpecific.AIBehavior/AIID -> AICode + val1..20).
+    // Lazily loaded from wad.xml the same way VehicleTemplates is; consumed only by SpawnPoint.BuildNpcAi
+    // (engine-on). An empty table is harmless — BuildNpcAi still hands out a basic NpcAiState (NPC.md §10).
+    private IDictionary<int, CreatureAiProfile> _creatureAiProfiles;
+
+    private IDictionary<int, CreatureAiProfile> CreatureAiProfiles
+    {
+        get
+        {
+            if (_creatureAiProfiles == null)
+            {
+                try
+                {
+                    var wadXmlPath = Path.Combine(GamePath, "wad.xml");
+                    _creatureAiProfiles = File.Exists(wadXmlPath)
+                        ? WadXmlWorldDataLoader.LoadCreatureAiProfiles(wadXmlPath)
+                        : new Dictionary<int, CreatureAiProfile>();
+                }
+                catch
+                {
+                    _creatureAiProfiles = new Dictionary<int, CreatureAiProfile>();
+                }
+            }
+            return _creatureAiProfiles;
+        }
+    }
+
+    /// <summary>Look up a tCreatureAI profile by AIID (a creature's <c>CreatureSpecific.AIBehavior</c>), or null
+    /// if that id is unauthored. A null result is safe: <see cref="Entities.SpawnPoint"/> still builds a basic AI.</summary>
+    public CreatureAiProfile GetCreatureAiProfile(int aiId)
+        => CreatureAiProfiles.TryGetValue(aiId, out var p) ? p : null;
 
     /// <summary>Pick a random creature enhancement for the given SIGNED tier (the sinLevelAdjust key a spawn's
     /// LevelOffset selects), or null if that tier has no authored enhancement. Mirrors SelectRandomEnhancement

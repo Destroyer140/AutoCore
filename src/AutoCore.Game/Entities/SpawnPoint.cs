@@ -3,10 +3,12 @@ namespace AutoCore.Game.Entities;
 using AutoCore.Game.Constants;
 using AutoCore.Game.CloneBases;
 using AutoCore.Game.CloneBases.Specifics;
+using AutoCore.Game.Diagnostics;
 using AutoCore.Game.EntityTemplates;
 using AutoCore.Game.Managers;
 using AutoCore.Game.Map;
 using AutoCore.Game.Mission;
+using AutoCore.Game.Npc;
 using AutoCore.Game.Structures;
 using AutoCore.Game.TNL.Ghost;
 using AutoCore.Utils;
@@ -110,6 +112,15 @@ public class SpawnPoint : ClonedObjectBase
             // Carry this point's on-death trigger so the car's death fires it (15818 for #580).
             if (Template.TriggerEvents is { Length: > 0 } && Template.TriggerEvents[0] >= 0)
                 vehicle.OnDeathTriggerCoid = Template.TriggerEvents[0];
+
+            // NPC-AI (engine-on only): the template driver is already attached as Owner by
+            // InitializeFromTemplate; copy its AI behavior + this point's patrol path so the chase car
+            // (Final Exam #580) actually drives. Assigned BEFORE SetMap for NpcAiEntities registration.
+            if (AiAssignmentEnabled && vehicle.Owner?.GetAsCreature() is Creature templateDriver)
+            {
+                ApplyDriverAi(vehicle, templateDriver);
+                ApplySpawnPath(vehicle, Template, ResolveTemplatePath());
+            }
 
             vehicle.SetMap(Map);
             vehicle.CreateGhost();
@@ -295,6 +306,17 @@ public class SpawnPoint : ClonedObjectBase
         creature.Layer = Layer;
         creature.Rotation = Rotation;
         creature.SpawnOwner = ObjectId.Coid;
+
+        // NPC-AI (engine-on only): combat creatures (IsNPC == 0) get a patrol path + AI brain so they
+        // path/aggro. Static/interactive NPCs (IsNPC != 0, e.g. mission givers like Gunny) are left alone —
+        // they keep our existing standing behavior. Assigned BEFORE SetMap so EnterMap's HasNpcAi check
+        // registers it in Map.NpcAiEntities.
+        if (AiAssignmentEnabled && cloneBaseCreature != null && cloneBaseCreature.CreatureSpecific.IsNPC == 0)
+        {
+            ApplySpawnPath(creature, Template, ResolveTemplatePath());
+            creature.NpcAi = BuildNpcAi(cloneBaseCreature.CreatureSpecific.AIBehavior, creature.Position);
+        }
+
         creature.SetMap(Map);
         creature.CreateGhost();
 
@@ -330,9 +352,135 @@ public class SpawnPoint : ClonedObjectBase
         vehicle.Layer = Layer;
         vehicle.Position = Position;
         vehicle.Rotation = Rotation;
+
+        // NPC-AI (engine-on only): give the vehicle a driver (level/faction/AI behavior) + patrol path so it
+        // can path/aggro. No driver CBID (clonebase DefaultDriver == 0) => no AI brain, so the vehicle stays
+        // put. Assigned BEFORE SetMap so EnterMap's HasNpcAi check registers it in Map.NpcAiEntities.
+        if (AiAssignmentEnabled)
+        {
+            var cloneBaseVehicle = vehicle.CloneBaseObject as CloneBaseVehicle;
+            var driver = BuildDriver(0, cloneBaseVehicle?.VehicleSpecific.DefaultDriver ?? 0, 0);
+            if (driver != null)
+            {
+                vehicle.SetOwner(driver);
+                ApplyDriverAi(vehicle, driver);
+            }
+
+            ApplySpawnPath(vehicle, Template, ResolveTemplatePath());
+        }
+
         vehicle.SetMap(Map);
         vehicle.CreateGhost();
 
         return vehicle;
     }
+
+    // ===== SCAR NPC-AI assignment helpers (#14/#15, step 19) — grafted onto OUR SpawnPoint. =====
+    // Every caller is gated by AiAssignmentEnabled, so with the engine/tick levers OFF (defaults) NO
+    // NpcAi / path / driver is assigned and the spawn path is byte-identical to comb-r3.
+
+    /// <summary>Master gate: assign NPC AI only when the engine master AND the AI-tick lever are both on.</summary>
+    private static bool AiAssignmentEnabled
+        => NpcEngineToggle.Enabled && WireIsolationLevers.EnableNpcAiTick;
+
+    /// <summary>Prefer the vehicle-template's explicit driver, else the vehicle clonebase's DefaultDriver.</summary>
+    internal static int ResolveDriverCbid(int templateDriverCbid, int defaultDriverCbid)
+        => templateDriverCbid > 0 ? templateDriverCbid : defaultDriverCbid;
+
+    /// <summary>Applies MapPathCoid/InitialPatrolDistance/ReverseDirection from the spawn template onto a creature.</summary>
+    internal static void ApplySpawnPath(Creature creature, SpawnPointTemplate template, MapPathTemplate path)
+    {
+        ArgumentNullException.ThrowIfNull(creature);
+        ResolveSpawnPath(template, path, out var coid, out var patrol, out var reversing);
+        creature.CoidCurrentPath = coid;
+        creature.PatrolDistance = patrol;
+        creature.PathReversing = reversing;
+    }
+
+    /// <summary>Vehicle counterpart of <see cref="ApplySpawnPath(Creature, SpawnPointTemplate, MapPathTemplate)"/>.</summary>
+    internal static void ApplySpawnPath(Vehicle vehicle, SpawnPointTemplate template, MapPathTemplate path)
+    {
+        ArgumentNullException.ThrowIfNull(vehicle);
+        ResolveSpawnPath(template, path, out var coid, out var patrol, out var reversing);
+        vehicle.CoidCurrentPath = coid;
+        vehicle.PatrolDistance = patrol;
+        vehicle.PathReversing = reversing;
+    }
+
+    private static void ResolveSpawnPath(
+        SpawnPointTemplate template,
+        MapPathTemplate path,
+        out long coid,
+        out float patrol,
+        out bool reversing)
+    {
+        if (template == null || template.MapPathCoid <= 0)
+        {
+            coid = -1;
+            patrol = 0f;
+            reversing = false;
+            return;
+        }
+
+        coid = template.MapPathCoid;
+        patrol = template.InitialPatrolDistance;
+        reversing = path?.ReverseDirection ?? false;
+    }
+
+    /// <summary>
+    /// Builds the (unmapped, ghostless) driver creature that supplies an NPC vehicle's combat level and
+    /// faction chain (<see cref="ClonedObjectBase.GetIDFaction"/>) and its wad.xml AI behavior. Returns
+    /// null when no driver CBID is available (template nor clonebase default).
+    /// </summary>
+    private Creature BuildDriver(int templateDriverCbid, int defaultDriverCbid, int levelOffset)
+    {
+        var driverCbid = ResolveDriverCbid(templateDriverCbid, defaultDriverCbid);
+        if (driverCbid <= 0)
+            return null;
+
+        var driver = new Creature();
+        var counter = Map.LocalCoidCounter;
+        AssignMapNpcIdentity(driver, ref counter);
+        Map.LocalCoidCounter = counter;
+        driver.LoadCloneBase(driverCbid);
+        driver.SetupCBFields();
+
+        var baseLevel = (driver.CloneBaseObject as CloneBaseCreature)?.CreatureSpecific.BaseLevel ?? 1;
+        driver.Level = CalculateSpawnLevel(baseLevel, levelOffset);
+        driver.Position = Position;
+        driver.Rotation = Rotation;
+        driver.Layer = Layer;
+
+        return driver;
+    }
+
+    /// <summary>Copies the driver's wad.xml AI behavior onto the vehicle it owns.</summary>
+    private static void ApplyDriverAi(Vehicle vehicle, Creature driver)
+    {
+        var aiId = (driver?.CloneBaseObject as CloneBaseCreature)?.CreatureSpecific.AIBehavior ?? 0;
+        vehicle.NpcAi = BuildNpcAi(aiId, vehicle.Position);
+    }
+
+    /// <summary>
+    /// Resolves a wad.xml tCreatureAI profile (AIBehavior/AIID) into runtime NPC AI state. Deviates from
+    /// SCAR (which returns null on a null profile): a combat NPC ALWAYS gets a basic <see cref="NpcAiState"/>
+    /// so it patrols/aggros even when the AIID is unauthored or the tCreatureAI table is empty. A null
+    /// Profile is fully handled by NpcCombatAi (default aggro range, no flee/help) — never throws.
+    /// </summary>
+    private static NpcAiState BuildNpcAi(int aiBehaviorId, Vector3 homePosition)
+    {
+        var profile = aiBehaviorId > 0 ? AssetManager.Instance.GetCreatureAiProfile(aiBehaviorId) : null;
+        return new NpcAiState { Profile = profile, HomePosition = homePosition };
+    }
+
+    /// <summary>Resolves this spawn point's <see cref="SpawnPointTemplate.MapPathCoid"/> on the current map.</summary>
+    private MapPathTemplate ResolveTemplatePath()
+    {
+        if (Template.MapPathCoid <= 0 || Map == null)
+            return null;
+
+        Map.TryGetMapPath(Template.MapPathCoid, out var path);
+        return path;
+    }
+    // ===== end SCAR NPC-AI assignment helpers =====
 }
