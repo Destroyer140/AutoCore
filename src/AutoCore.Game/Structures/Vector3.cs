@@ -34,4 +34,14 @@ public struct Vector3
     {
         return (X - other.X) * (X - other.X) + (Y - other.Y) * (Y - other.Y) + (Z - other.Z) * (Z - other.Z);
     }
+
+    /// <summary>Horizontal (ground-plane) distance, ignoring Y. Used by NPC combat-range checks so a
+    /// frozen-Y height gap on sloped terrain can't inflate the distance and defeat the standoff.</summary>
+    public float DistXZ(Vector3 other) => (float)Math.Sqrt(DistSqXZ(other));
+
+    /// <summary>Squared horizontal distance, ignoring Y (see <see cref="DistXZ"/>).</summary>
+    public float DistSqXZ(Vector3 other)
+    {
+        return (X - other.X) * (X - other.X) + (Z - other.Z) * (Z - other.Z);
+    }
 }

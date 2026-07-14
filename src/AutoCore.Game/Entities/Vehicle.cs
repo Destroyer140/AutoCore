@@ -476,15 +476,31 @@ public class Vehicle : SimpleObject
     // We'll experiment with multiple ChatTypes to see what the client renders differently.
     private static readonly Dictionary<long, long> _lastCombatMsgByAttackerMs = new();
 
-    private static void TrySendCombatMessage(Character? attacker, string message, ChatType chatType = ChatType.CombatMessage_Regular)
+    private static void TrySendCombatMessage(
+        Character? attacker,
+        string message,
+        ChatType chatType = ChatType.CombatMessage_Regular,
+        IReadOnlyCollection<TNLConnection>? extraWitnesses = null)
     {
         try
         {
-            var conn = attacker?.OwningConnection;
-            if (conn == null)
+            // Recipients: the attacker's own connection (null for an NPC shooter) UNION every victim
+            // connection passed in, deduped. The victim send is what surfaces incoming NPC fire in the
+            // player's combat log — an NPC attacker has no OwningConnection, so an attacker-only send
+            // was dropped entirely (the same root cause the 0x2023 routing fixes).
+            var recipients = new HashSet<TNLConnection>();
+            if (attacker?.OwningConnection != null)
+                recipients.Add(attacker.OwningConnection);
+            if (extraWitnesses != null)
+                foreach (var c in extraWitnesses)
+                    if (c != null)
+                        recipients.Add(c);
+
+            if (recipients.Count == 0)
                 return;
 
-            // Simple rate limit per attacker to avoid flooding client chat.
+            // Simple rate limit per attacker to avoid flooding client chat. One check gates the whole
+            // recipient set (keyed on the shooter coid) so multi-slot fire doesn't spam floaters.
             var now = Environment.TickCount64;
             var key = attacker?.ObjectId.Coid ?? 0;
             if (key != 0)
@@ -495,15 +511,16 @@ public class Vehicle : SimpleObject
             }
 
             var msgLen = (short)(Encoding.UTF8.GetByteCount(message) + 1); // include null terminator
-            conn.SendGamePacket(new BroadcastPacket
-            {
-                ChatType = chatType,
-                SenderCoid = (ulong)(attacker?.ObjectId.Coid ?? 0),
-                IsGM = false,
-                Sender = "Combat",
-                MessageLength = msgLen,
-                Message = message
-            });
+            foreach (var conn in recipients)
+                conn.SendGamePacket(new BroadcastPacket
+                {
+                    ChatType = chatType,
+                    SenderCoid = (ulong)(attacker?.ObjectId.Coid ?? 0),
+                    IsGM = false,
+                    Sender = "Combat",
+                    MessageLength = msgLen,
+                    Message = message
+                });
 
         }
         catch
@@ -512,12 +529,13 @@ public class Vehicle : SimpleObject
         }
     }
 
-    private static void TrySendCombatHitProbe(Character? attacker, int actualDamage)
+    private static void TrySendCombatHitProbe(Character? attacker, int actualDamage, IReadOnlyCollection<TNLConnection>? witnesses = null)
     {
         // Send minimal strings in different chat channels so we can see which UI the client uses.
         // (If none become "floating text", then floating text likely requires a different opcode/packet than Broadcast.)
-        TrySendCombatMessage(attacker, actualDamage.ToString(), ChatType.CombatMessage_Regular);
-        TrySendCombatMessage(attacker, actualDamage.ToString(), ChatType.CombatMessage_Health);
+        // Routed to the attacker AND every victim (witnesses) so an NPC-inflicted hit is visible too.
+        TrySendCombatMessage(attacker, actualDamage.ToString(), ChatType.CombatMessage_Regular, witnesses);
+        TrySendCombatMessage(attacker, actualDamage.ToString(), ChatType.CombatMessage_Health, witnesses);
     }
 
     private static void TrySendCombatMissProbe(Character? attacker)
@@ -1199,6 +1217,32 @@ public class Vehicle : SimpleObject
             ProcessCombatInternal();
     }
 
+    /// <summary>
+    /// Collects the DISTINCT client connections that must witness this tick's combat: the ATTACKER's
+    /// connection (null when the attacker is an NPC — <see cref="Owner"/> is a driver Creature, not a
+    /// Character) UNION every VICTIM's connection, resolved from each hit's target TFID via
+    /// <see cref="ObjectManager"/> then <see cref="ClonedObjectBase.GetSuperCharacter"/>. Deduped so a
+    /// connection that is both attacker and victim only receives one copy. This is SCAR parity
+    /// (TrySendDamagePacket): the 0x2023 packet used to go only to the attacker's connection, so an
+    /// NPC-fired shot (no attacker connection) was dropped and the player-victim never saw it.
+    /// </summary>
+    private HashSet<TNLConnection> CollectCombatWitnessConnections(Character? attackerChar, DamagePacket packet)
+    {
+        var connections = new HashSet<TNLConnection>();
+
+        if (attackerChar?.OwningConnection != null)
+            connections.Add(attackerChar.OwningConnection);
+
+        foreach (var (target, _, _, _) in packet.Hits)
+        {
+            var victimConn = ObjectManager.Instance.GetObject(target)?.GetSuperCharacter(false)?.OwningConnection;
+            if (victimConn != null)
+                connections.Add(victimConn);
+        }
+
+        return connections;
+    }
+
     private void ProcessCombatInternal()
     {
         if (Firing <= 0)
@@ -1236,6 +1280,14 @@ public class Vehicle : SimpleObject
         TryFireSlot(0x02, WeaponTurret, WantedTurretDirection, includeHardTarget: true, ref _lastFireMsTurret);
         TryFireSlot(0x04, WeaponRear, (float)System.Math.PI, includeHardTarget: false, ref _lastFireMsRear);
 
+        // Recipient set for this tick's combat packets: the attacker's connection UNION every victim's
+        // (deduped). An NPC shooter's Owner is a driver Creature, not a Character, so attackerChar is null
+        // and an attacker-only send DROPS the packet — the player-victim never renders the shot and HP
+        // falls silently. Resolving each hit's victim connection is the fix that makes NPC fire visible.
+        // Computed once and reused for the damage packet AND the destroy sends. Recipients only — the
+        // packet bytes/format are untouched.
+        var witnesses = CollectCombatWitnessConnections(attackerChar, damagePacket);
+
         if (damagePacket.Hits.Count > 0)
         {
             // Tuning diagnostic (v231 damage rewrite): firing mask + per-shot damage spread + crit count
@@ -1247,9 +1299,10 @@ public class Vehicle : SimpleObject
                 Firing, attackerLevel, damagePacket.Hits.Count,
                 string.Join(",", damagePacket.Hits.ConvertAll(h => h.Damage)), critCount);
 
-            TrySendCombatHitProbe(attackerChar, damagePacket.Hits[0].Damage);
-            try { attackerChar?.OwningConnection?.SendGamePacket(damagePacket, skipOpcode: true); }
-            catch { }
+            TrySendCombatHitProbe(attackerChar, damagePacket.Hits[0].Damage, witnesses);
+            foreach (var conn in witnesses)
+                try { conn.SendGamePacket(damagePacket, skipOpcode: true); }
+                catch { }
         }
         else if (anyEngaged)
         {
@@ -1260,10 +1313,15 @@ public class Vehicle : SimpleObject
 
         // Destroy killed world objects AFTER the damage packet so the client applies HP→0 first and runs
         // its own destruction (debris FX, matching a ram) rather than snapping the object out on a bare
-        // DestroyObject that arrives before the damage.
+        // DestroyObject that arrives before the damage. Routed to the same witness set so a destroyed
+        // player vehicle (and the attacker) both see the removal, not just the attacker.
         foreach (var obj in destroyQueue)
-            try { attackerChar?.OwningConnection?.SendGamePacket(new DestroyObjectPacket(obj.ObjectId)); }
-            catch { }
+        {
+            var destroy = new DestroyObjectPacket(obj.ObjectId);
+            foreach (var conn in witnesses)
+                try { conn.SendGamePacket(destroy); }
+                catch { }
+        }
 
         // Fire one armed weapon slot into its OWN cone: cooldown-gate on the slot's own last-fire stamp,
         // acquire targets around this slot's aim, apply direct + explosion damage, and append the hits and

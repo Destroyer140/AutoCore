@@ -38,6 +38,13 @@ public static class NpcCombatAi
     /// <summary>Engage closes to this fraction of the weapon's max range before opening fire.</summary>
     private const float EngageCloseFactor = 0.8f;
 
+    /// <summary>
+    /// Minimum XZ stop distance from the target (world units, ≈ a vehicle collision radius). Floors the
+    /// weapon-range standoff (<see cref="StandoffDistance"/>) so a short-range — or frozen-Y — NPC parks
+    /// at a firing distance instead of driving into the target's exact center (the ramming fix).
+    /// </summary>
+    private const float MinStandoff = 14f;
+
     /// <summary>Distance (world units) at which a returning NPC is considered "home" and resumes patrol.</summary>
     private const float ResumePathRadius = 5f;
 
@@ -131,8 +138,9 @@ public static class NpcCombatAi
         var target = entity.Target;
         var (_, weapon) = SelectFiringWeapon(entity);
         var rangeMax = WeaponRangeMax(weapon);
-        var desired = rangeMax > 0f ? rangeMax * EngageCloseFactor : 0f;
-        var closed = entity.Position.Dist(target.Position) <= desired;
+        // XZ standoff (Fix 2): stop closing at max(EngageCloseFactor*range, MinStandoff). XZ-only so a
+        // frozen-Y height gap can't inflate the distance and keep the NPC driving into the target's center.
+        var closed = entity.Position.DistXZ(target.Position) <= StandoffDistance(rangeMax);
 
         CombatMove(entity, npcAi, target.Position, atRange: closed, dt);
 
@@ -157,7 +165,11 @@ public static class NpcCombatAi
         var target = entity.Target;
         var (bit, weapon) = SelectFiringWeapon(entity);
         var rangeMax = WeaponRangeMax(weapon);
-        var inRange = rangeMax <= 0f || entity.Position.Dist(target.Position) <= rangeMax;
+        // XZ-only range basis (Fix 2): a frozen-Y height gap on sloped terrain must not inflate the
+        // distance past rangeMax (which used to defeat the standoff so the NPC closed into the target).
+        var distXZ = entity.Position.DistXZ(target.Position);
+        var inRange = rangeMax <= 0f || distXZ <= rangeMax;      // weapon can reach -> may fire
+        var atStandoff = distXZ <= StandoffDistance(rangeMax);   // close enough -> stop moving & hold
 
         // Fire when the target is in weapon range — independent of movement (client parity: FireWeapons
         // runs every tick with a may-fire flag, not gated on whether the NPC also pursued this tick).
@@ -172,7 +184,9 @@ public static class NpcCombatAi
             CeaseFire(entity);
         }
 
-        CombatMove(entity, npcAi, target.Position, atRange: inRange, dt);
+        // Stop closing at the standoff (not at rangeMax): the NPC holds at a firing distance and shoots
+        // instead of overlapping the target's center. Between standoff and rangeMax it fires while closing.
+        CombatMove(entity, npcAi, target.Position, atRange: atStandoff, dt);
     }
 
     /// <summary>
@@ -192,7 +206,8 @@ public static class NpcCombatAi
         }
 
         var tether = System.Math.Max(GetPatrolDistance(entity), LeashRadius);
-        var strayed = entity.Position.Dist(npcAi.ReturnAnchor) > tether;
+        // XZ-only (Fix 2): the anchor's frozen spawn/path Y vs the NPC's pursuit Y must not read as strayed.
+        var strayed = entity.Position.DistXZ(npcAi.ReturnAnchor) > tether;
         if (!atRange && !strayed)
         {
             SteerToward(entity, targetPos, NpcTicker.ResolveSpeed(entity), dt);
@@ -238,7 +253,8 @@ public static class NpcCombatAi
         if (!npcAi.HasPathAnchor)
         {
             var leash = System.Math.Max(GetPatrolDistance(entity), LeashRadius);
-            if (entity.Position.Dist(npcAi.ReturnAnchor) <= leash)
+            // XZ-only (Fix 2): match the XZ aggro/standoff basis so a Y drift can't trigger a false leash.
+            if (entity.Position.DistXZ(npcAi.ReturnAnchor) <= leash)
                 return false;
 
             Disengage(entity, npcAi);
@@ -246,7 +262,7 @@ public static class NpcCombatAi
         }
 
         var target = entity.Target;
-        if (target == null || entity.Position.Dist(target.Position) <= ResolveAggroRange(entity, npcAi))
+        if (target == null || entity.Position.DistXZ(target.Position) <= ResolveAggroRange(entity, npcAi))
             return false;
 
         Disengage(entity, npcAi);
@@ -280,10 +296,11 @@ public static class NpcCombatAi
     /// <summary>
     /// Runs the flee latch each tick before the state switch. Returns <c>true</c> when it fully
     /// handled the tick (caller returns): while <see cref="NpcAiState.FleeUntilMs"/> holds the NPC
-    /// runs home; on expiry it re-engages if recovered to <c>val4</c> (returns <c>false</c> so the
-    /// Combat branch runs) or re-extends the latch and keeps fleeing. Zero-val profiles never enter
-    /// this path because <see cref="EnterFlee"/> is gated by the single <see cref="ShouldFlee"/>
-    /// predicate.
+    /// runs home; on expiry it re-engages if it has genuinely recovered (past both <c>val4</c> and its
+    /// own flee band, returning <c>false</c> so the Combat branch runs), otherwise it de-aggros ONCE
+    /// (drops the target and resumes patrol) rather than looping forever — see Fix 4 body comment. Zero-
+    /// val profiles never enter this path because <see cref="EnterFlee"/> is gated by the single
+    /// <see cref="ShouldFlee"/> predicate.
     /// </summary>
     private static bool TickFleeLifecycle(ClonedObjectBase entity, NpcAiState npcAi, long nowMs, float dt)
     {
@@ -293,16 +310,21 @@ public static class NpcCombatAi
             return true;
         }
 
+        // Flee window elapsed. NPCs have NO HP regen, so re-running the flee band every val1 ms is
+        // deterministic and loops forever: re-extending the latch = permanent flee, and re-engaging just
+        // re-trips the flee band = peel-to-spawn/return oscillation (Fix 4). Break the loop. Re-engage only
+        // if the NPC has genuinely recovered past BOTH the re-engage threshold (val4) AND its own flee band
+        // (so it won't immediately re-flee) — which a no-regen NPC never does; otherwise DE-AGGRO cleanly
+        // ONCE (drop the target, walk home, resume patrol) instead of oscillating.
         var reengage = npcAi.Profile?.ValReengageThreshold ?? 0f;
-        if (HpRatio(entity) >= reengage)
+        if (HpRatio(entity) >= reengage && !ShouldFlee(entity, npcAi))
         {
             npcAi.FleeUntilMs = 0;
             SetCombatState(entity, HBAICombatState.Combat);
             return false;
         }
 
-        npcAi.FleeUntilMs = nowMs + (long)(npcAi.Profile?.ValFleeOrEngageTimerMs ?? 0f);
-        TickFlee(entity, npcAi, dt);
+        Disengage(entity, npcAi);
         return true;
     }
 
@@ -506,6 +528,16 @@ public static class NpcCombatAi
         return weapon?.CloneBaseWeapon?.WeaponSpecific.RangeMax ?? 0f;
     }
 
+    /// <summary>
+    /// XZ standoff the NPC holds from its target: the weapon's engage band
+    /// (<see cref="EngageCloseFactor"/> of max range) floored at <see cref="MinStandoff"/> so a
+    /// short-range / unknown-range (rangeMax==0) NPC still parks at a firing distance instead of
+    /// overlapping the target's center. Compared on XZ only (ignore Y) so a frozen-Y height gap on
+    /// sloped terrain can't inflate the distance and defeat the standoff.
+    /// </summary>
+    private static float StandoffDistance(float rangeMax)
+        => System.Math.Max(rangeMax * EngageCloseFactor, MinStandoff);
+
     private static float GetPatrolDistance(ClonedObjectBase entity) => entity switch
     {
         Vehicle vehicle => vehicle.PatrolDistance,
@@ -527,9 +559,17 @@ public static class NpcCombatAi
 
         var step = System.Math.Min(speed * dt, dist);
         var inv = 1f / dist;
+        // Y palliative (Fix 3): the server has NO terrain heightmap to sample, so instead of freezing Y at
+        // the spawn/last-waypoint height (which leaves NPCs running on top of / under the target on slopes),
+        // lerp Y toward the steer target's Y each tick — targetPos.Y is the player's grounded height while
+        // pursuing (or the return anchor's height while homing). Reuses SoftNpcPathMotion.YBlendPerSecond
+        // for consistency. Explicitly APPROXIMATE: it tracks the target's height, not real terrain, so it
+        // still won't follow convex hills between the two — it only shrinks the Y gap (also helps Fix 2).
+        var yAlpha = System.Math.Clamp(SoftNpcPathMotion.YBlendPerSecond * dt, 0f, 1f);
+        var newY = entity.Position.Y + ((targetPos.Y - entity.Position.Y) * yAlpha);
         var newPos = new Vector3(
             entity.Position.X + (dx * inv * step),
-            entity.Position.Y,
+            newY,
             entity.Position.Z + (dz * inv * step));
         var velocity = new Vector3(dx * inv * speed, 0f, dz * inv * speed);
         var rotation = YawQuaternion(dx, dz);
