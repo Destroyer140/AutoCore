@@ -105,6 +105,10 @@ public class SpawnPoint : ClonedObjectBase
             vehicle.InitializeFromTemplate(template, Faction, ref counter);
             Map.LocalCoidCounter = counter;
 
+            // Client-parity: spawn-point faction override → template driver (the car's GetIDFaction root),
+            // and realign the car's own Faction so server cone-fire agrees with client hostility colour.
+            ApplyAuthoredFaction(vehicle.Owner, vehicle);
+
             vehicle.Layer = Layer;
             vehicle.Position = Position;
             vehicle.Rotation = Rotation;
@@ -317,6 +321,11 @@ public class SpawnPoint : ClonedObjectBase
             creature.NpcAi = BuildNpcAi(cloneBaseCreature.CreatureSpecific.AIBehavior, creature.Position);
         }
 
+        // Client-parity: stamp the spawn-point's authored faction onto the creature (no-op unless the
+        // point overrides faction). Fixes "authored-hostile mobs read Neutral" — a creature whose
+        // clonebase faction matches the player race is coloured friendly until the point's override lands.
+        ApplyAuthoredFaction(creature);
+
         creature.SetMap(Map);
         creature.CreateGhost();
 
@@ -364,6 +373,8 @@ public class SpawnPoint : ClonedObjectBase
             {
                 vehicle.SetOwner(driver);
                 ApplyDriverAi(vehicle, driver);
+                // Client-parity: spawn-point faction override → driver (the vehicle's GetIDFaction root).
+                ApplyAuthoredFaction(driver, vehicle);
             }
 
             ApplySpawnPath(vehicle, Template, ResolveTemplatePath());
@@ -382,6 +393,32 @@ public class SpawnPoint : ClonedObjectBase
     /// <summary>Master gate: assign NPC AI only when the engine master AND the AI-tick lever are both on.</summary>
     private static bool AiAssignmentEnabled
         => NpcEngineToggle.Enabled && WireIsolationLevers.EnableNpcAiTick;
+
+    /// <summary>
+    /// Applies this point's authored faction override to a just-spawned AI, mirroring retail
+    /// CVOGSpawnPoint::CreateCreature/CreateTemplateAI (@0x564f60): when the point's faction is authored
+    /// (map FactionDirty flag, client obj +0x1a8) the AI's ID faction is set to the point's faction
+    /// (client SetIDFaction), overriding the clonebase default from SetupCBFields. This is the value the
+    /// client reads for hostility colour — IsEnemy @0x5c9450 compares team factions, which fall back to
+    /// the ID faction when unset (GetTeamFaction @0x5c81d0) — and what server aggro/damage use
+    /// (FactionHostility over GetIDFaction). <paramref name="root"/> is the object whose GetIDFaction the
+    /// client reads: the creature itself, or an NPC vehicle's driver. For a vehicle, its own Faction field
+    /// is realigned to the (post-override) root so server cone-fire (Vehicle.IsHostileFireTarget, which
+    /// tests the raw Faction field) agrees with client hostility. No-op when the point does not override
+    /// (the AI keeps its clonebase faction, e.g. friendly mission-giver NPCs) or the engine master is off
+    /// (bail switch), preserving comb-r3 behaviour.
+    /// </summary>
+    private void ApplyAuthoredFaction(ClonedObjectBase root, Vehicle vehicle = null)
+    {
+        if (!NpcEngineToggle.Enabled || !Template.FactionDirty)
+            return;
+
+        if (root != null)
+            root.Faction = Faction; // == Template.OriginalFaction (stamped in SpawnPointTemplate.Create)
+
+        if (vehicle?.Owner != null)
+            vehicle.Faction = vehicle.GetIDFaction();
+    }
 
     /// <summary>Prefer the vehicle-template's explicit driver, else the vehicle clonebase's DefaultDriver.</summary>
     internal static int ResolveDriverCbid(int templateDriverCbid, int defaultDriverCbid)

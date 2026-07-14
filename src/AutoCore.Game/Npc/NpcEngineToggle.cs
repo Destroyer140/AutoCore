@@ -11,6 +11,7 @@ namespace AutoCore.Game.Npc;
 /// </summary>
 public static class NpcEngineToggle
 {
-    /// <summary>Process-global master enable for the adopted NPC-AI/ghost/pose engine. Default OFF.</summary>
-    public static bool Enabled;
+    /// <summary>Process-global master enable for the adopted NPC-AI/ghost/pose engine. Default ON
+    /// (comb-r4 production). Flip false as the bail switch to boot byte-identical to comb-r3.</summary>
+    public static bool Enabled = true;
 }

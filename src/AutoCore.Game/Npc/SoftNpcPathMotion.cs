@@ -9,8 +9,8 @@ using AutoCore.Game.Structures;
 /// </summary>
 public static class SoftNpcPathMotion
 {
-    /// <summary>Isolation lever: when true, <see cref="NpcTicker"/> softens path steps.</summary>
-    public static bool Enabled { get; set; }
+    /// <summary>Isolation lever: when true, <see cref="NpcTicker"/> softens path steps. Default ON (comb-r4; SCAR TRUE).</summary>
+    public static bool Enabled { get; set; } = true;
 
     /// <summary>Max yaw change (rad/s) toward path heading.</summary>
     public static float MaxYawRateRadiansPerSecond { get; set; } = MathF.PI; // 180°/s

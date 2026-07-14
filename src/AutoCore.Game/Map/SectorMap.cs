@@ -20,15 +20,15 @@ public class SectorMap
     public static bool ScopeGlobalVehicles { get; set; } = true;
     /// <summary>Isolation lever: CreateVehicle for foreign global vehicles (may still ghost).</summary>
     public static bool ScopeGlobalVehicleCreate { get; set; } = true;
-    /// <summary>Foreign global ObjectInScope (ghost) only. OFF by default (retail crash risk).</summary>
-    public static bool ScopeGlobalVehicleGhost { get; set; } = false;
+    /// <summary>Foreign global ObjectInScope (ghost) only. ON by default (comb-r4 production; SCAR TRUE).</summary>
+    public static bool ScopeGlobalVehicleGhost { get; set; } = true;
     /// <summary>
     /// Renamed from SCAR's <c>SendGroupReactionCall</c> bool to dodge our <see cref="SendGroupReactionCall"/>
     /// METHOD name. When false the method early-returns without emitting 0x206C.
     /// </summary>
     public static bool EmitGroupReactionCall { get; set; } = true;
-    /// <summary>Route scope via PerformScopeQuery/InterestSelector (true) vs legacy ObjectsInRange (false, default).</summary>
-    public static bool EnableInterestScopeQuery { get; set; } = false;
+    /// <summary>Route scope via PerformScopeQuery/InterestSelector (true, comb-r4 default) vs legacy ObjectsInRange (false).</summary>
+    public static bool EnableInterestScopeQuery { get; set; } = true;
 
     /// <summary>NPC creatures/vehicles currently on this map with an active <see cref="Npc.NpcAiState"/>.</summary>
     public List<ClonedObjectBase> NpcAiEntities { get; } = new();

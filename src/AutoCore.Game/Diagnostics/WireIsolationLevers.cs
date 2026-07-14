@@ -18,11 +18,14 @@ public static class WireIsolationLevers
     public const string EnvPrefix = "AUTOCORE_WIRE_";
 
     // ===== SCAR NPC-AI/ghost engine adoption levers (#14/#15) =====
+    // Production ON-state (comb-r4): the full engine boots on by default. Field initializers below
+    // match ResetToDefaults so the defaults are correct even on code paths that read a lever before
+    // ApplyFromEnvironmentAndConfigFiles runs. The lever mechanism is retained as a bail switch.
     /// <summary>Server NPC AI motion/aggro tick (no wire). Read in SectorServer.MainLoop + SpawnPoint.</summary>
-    public static bool EnableNpcAiTick;
+    public static bool EnableNpcAiTick = true;
 
     /// <summary>212→288 CreateCreature extended body (WIRE). Read in CreateCreaturePacket.Write.</summary>
-    public static bool EnableCreateCreatureExtended;
+    public static bool EnableCreateCreatureExtended = true;
 
     private static readonly LeverDef[] LeverDefs =
     {
@@ -141,33 +144,37 @@ public static class WireIsolationLevers
 
     public static void ResetToDefaults()
     {
-        // Adoption defaults (#14/#15): master OFF and EVERY wire-changing lever FALSE so the server
-        // boots byte-identical to comb-r2. Overrides SCAR's TRUE defaults for AiState/Path.
-        NpcEngineToggle.Enabled = false;   // MASTER kill-switch
-        EnableNpcAiTick = false;
-        EnableCreateCreatureExtended = false;
-        SectorMap.EnableInterestScopeQuery = false;
+        // Production ON-state (comb-r4): the full adopted NPC-AI/ghost/pose engine is on by default,
+        // matching SCAR's shipped wire-isolation.levers.json. Every value below equals SCAR's shipped
+        // lever EXCEPT the four levers SCAR has no equivalent for (our grafted master + tick + extended
+        // create-creature + interest-scope, all ON) and WireDiag (SCAR ships TRUE; we keep the packet
+        // log OFF to avoid spam — flip live with `wire diag on`). The A/B experimental levers
+        // (DeferredForeignPose / ForeignReghostOwner / ClientSidePathVisual) use SCAR's shipped FALSE.
+        NpcEngineToggle.Enabled = true;    // MASTER — bail switch (flip false to boot byte-identical to comb-r3)
+        EnableNpcAiTick = true;
+        EnableCreateCreatureExtended = true;
+        SectorMap.EnableInterestScopeQuery = true;
 
-        WireDiag.Enabled = false;
+        WireDiag.Enabled = false;               // diagnostic packet log — SCAR ships TRUE; kept OFF (spam)
         SectorMap.ScopeGlobalVehicles = true;
         SectorMap.ScopeGlobalVehicleCreate = true;
-        SectorMap.ScopeGlobalVehicleGhost = false;
-        SectorMap.EmitGroupReactionCall = true; // matches comb-r2 0x206C sender
-        GhostVehicle.EnableAiStateWire = false; // SCAR ships TRUE — flipped for wire safety
-        GhostVehicle.EnablePathWire = false;    // SCAR ships TRUE — flipped for wire safety
-        GhostVehicle.EnableOwnerWire = true;    // matches our current wire — keep ON
-        GhostVehicle.EnableTemplateSpawnWire = true; // matches our current wire — keep ON
-        GhostVehicle.EnableMinimalForeignInitialProfile = false;
-        GhostVehicle.EnableMinimalForeignPathBlock = false;
-        GhostVehicle.EnableMinimalForeignTemplateSpawnBlock = false;
-        GhostVehicle.EnableMinimalForeignOwnerBlock = false;
-        GhostVehicle.EnableMinimalForeignHealthBlock = false;
-        GhostVehicle.EnableInitialHardpointPack = false;
-        GhostVehicle.EnableDeferredForeignPose = false;
-        GhostVehicle.EnableForeignReghostOwner = false;
+        SectorMap.ScopeGlobalVehicleGhost = true;   // SCAR TRUE
+        SectorMap.EmitGroupReactionCall = true;
+        GhostVehicle.EnableAiStateWire = true;      // SCAR TRUE
+        GhostVehicle.EnablePathWire = true;         // SCAR TRUE
+        GhostVehicle.EnableOwnerWire = true;
+        GhostVehicle.EnableTemplateSpawnWire = true;
+        GhostVehicle.EnableMinimalForeignInitialProfile = true;      // SCAR TRUE
+        GhostVehicle.EnableMinimalForeignPathBlock = true;           // SCAR TRUE
+        GhostVehicle.EnableMinimalForeignTemplateSpawnBlock = true;  // SCAR TRUE
+        GhostVehicle.EnableMinimalForeignOwnerBlock = true;          // SCAR TRUE
+        GhostVehicle.EnableMinimalForeignHealthBlock = true;         // SCAR TRUE
+        GhostVehicle.EnableInitialHardpointPack = true;             // SCAR TRUE (NPC-vehicle wheels)
+        GhostVehicle.EnableDeferredForeignPose = false;             // SCAR FALSE (A/B experimental)
+        GhostVehicle.EnableForeignReghostOwner = false;            // SCAR FALSE (A/B experimental)
         GhostVehicle.EnableForeignVehiclePosePriorityBoost = true;
-        SoftNpcPathMotion.Enabled = false;
-        GhostVehicle.EnableClientSidePathVisual = false;
+        SoftNpcPathMotion.Enabled = true;                          // SCAR TRUE
+        GhostVehicle.EnableClientSidePathVisual = false;          // SCAR FALSE (A/B experimental)
     }
 
     public static void ApplyFromEnvironmentVariables()

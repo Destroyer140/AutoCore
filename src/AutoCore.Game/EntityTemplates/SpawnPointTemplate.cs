@@ -44,7 +44,13 @@ public class SpawnPointTemplate : GraphicsObjectTemplate
             Rotation = Rotation
         };
 
-        // TODO: moar fields?
+        // Carry the authored spawn-point faction onto the entity when the map marks it overridden
+        // (FactionDirty). The retail client's CVOGSpawnPoint stores this as its ID faction and applies
+        // it to every AI it spawns (CreateCreature/CreateTemplateAI @0x564f60: SetIDFaction when the
+        // FactionDirty flag +0x1a8 is set). SpawnPoint.SpawnCreature/SpawnVehicle/SpawnTemplateSlot read
+        // it back. Left at the -1 default when not overridden, preserving each AI's clonebase faction.
+        if (FactionDirty)
+            spawnPoint.Faction = OriginalFaction;
 
         return spawnPoint;
     }

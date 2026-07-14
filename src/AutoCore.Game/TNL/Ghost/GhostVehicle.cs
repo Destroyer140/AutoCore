@@ -16,11 +16,11 @@ public class GhostVehicle : GhostObject
 
     /// <summary>Live A/B lever for the NPC AI-state wire block (Risk 5). Adoption default OFF
     /// (SCAR ships TRUE) — set by WireIsolationLevers.ResetToDefaults for wire safety.</summary>
-    public static bool EnableAiStateWire = false;
+    public static bool EnableAiStateWire = true;
 
     /// <summary>Isolation lever: when false, always omit the optional path block (flag false).
     /// Adoption default OFF (SCAR ships TRUE).</summary>
-    public static bool EnablePathWire = false;
+    public static bool EnablePathWire = true;
 
     /// <summary>Isolation lever: when false, always omit the CurrentOwner block (flag false).</summary>
     public static bool EnableOwnerWire = true;
@@ -34,20 +34,20 @@ public class GhostVehicle : GhostObject
     /// can leave +0x258 null — delta WheelSet hardpoint is the client recovery path).
     /// Disabled by default.
     /// </summary>
-    public static bool EnableMinimalForeignInitialProfile = false;
+    public static bool EnableMinimalForeignInitialProfile = true;
 
     /// <summary>
     /// Allows the documented path block during the minimal foreign-vehicle initial profile.
     /// This is a separate experiment because paths are initial-only and have client lifetime
     /// requirements distinct from pose replication.
     /// </summary>
-    public static bool EnableMinimalForeignPathBlock = false;
+    public static bool EnableMinimalForeignPathBlock = true;
 
     /// <summary>Allows template and spawn-owner fields during the minimal foreign initial profile.</summary>
-    public static bool EnableMinimalForeignTemplateSpawnBlock = false;
+    public static bool EnableMinimalForeignTemplateSpawnBlock = true;
 
     /// <summary>Allows the initial owner/driver construction block during the minimal profile.</summary>
-    public static bool EnableMinimalForeignOwnerBlock = false;
+    public static bool EnableMinimalForeignOwnerBlock = true;
 
     /// <summary>
     /// Admits <see cref="GhostObject.HealthMask"/>/<see cref="GhostObject.HealthMaxMask"/> under
@@ -56,7 +56,7 @@ public class GhostVehicle : GhostObject
     /// vtable +0x240/+0x248) — no clientHasOwner gate needed. Default false; enabled in the
     /// production wire-isolation.levers.json.
     /// </summary>
-    public static bool EnableMinimalForeignHealthBlock = false;
+    public static bool EnableMinimalForeignHealthBlock = true;
 
     /// <summary>Default for <see cref="HealthResendWindowMs"/>.</summary>
     public const int DefaultHealthResendWindowMs = 5000;
@@ -82,7 +82,7 @@ public class GhostVehicle : GhostObject
     /// can GiveItem/SetWheelset. Does not fix a live vehicle that already equip-failed with CBID 0.
     /// Off by default — isolation experiment only (see OWNER_WHEEL_RACE_RE §11).
     /// </summary>
-    public static bool EnableInitialHardpointPack = false;
+    public static bool EnableInitialHardpointPack = true;
 
     /// <summary>
     /// Priority-1 owner-on experiment: on foreign (global) <b>initial</b> packs, omit
