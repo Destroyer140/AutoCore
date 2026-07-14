@@ -33,6 +33,233 @@ public class Creature : SimpleObject
     public float PatrolDistance { get; set; }
     public bool PathReversing { get; set; }
 
+    // ===== On-foot creature ATTACK fields (drives NpcCombatAi.TickCombat's creature fire branch). =====
+    // Populated lazily on first combat via EnsureAttackProfile() from CreatureSpecific.Skills + the global
+    // skill catalog; a caller/test may also set them directly (respected when no clonebase skill data
+    // exists). Inert unless the master NpcEngineToggle is on (TryAttack short-circuits).
+
+    /// <summary>World-unit distance at which this creature can land an attack. Melee ≈ 6, ranged ≈ 38.
+    /// Must be &gt; 0 so the combat brain's inRange test isn't trivially true (see NpcCombatAi).</summary>
+    public float AttackRange { get; set; }
+
+    /// <summary>Pre-mitigation attack damage (the amount fed to DamageCalculator.ComputeFixed).</summary>
+    public int AttackDamage { get; set; }
+
+    /// <summary>Damage-type channel (0=physical .. 5), i.e. the skill damage ElementType low16 minus 0x11.</summary>
+    public int AttackDamageType { get; set; }
+
+    /// <summary>Cooldown between attacks (ms) = the combat SkillSet.PauseTime.</summary>
+    public long AttackCooldownMs { get; set; }
+
+    /// <summary>Combat SkillSet.SkillId (for the future 0x2031 attack-animation cast; -1 = none).</summary>
+    public int AttackSkillId { get; set; } = -1;
+
+    /// <summary>
+    /// The creature's engagement/strike range, resolving the attack profile on first read so it is always
+    /// &gt; 0 before the combat brain's inRange test (NpcCombatAi.EngagementRange). Reading it during
+    /// Engage/Combat guarantees a melee mob is treated as melee (≈6) and a ranged mob as ranged (≈38) from
+    /// the first tick, instead of a 0 range that makes inRange trivially true.
+    /// </summary>
+    public float EngagementAttackRange
+    {
+        get
+        {
+            EnsureAttackProfile();
+            return AttackRange;
+        }
+    }
+
+    // Default 0 (never-attacked): server nowMs is Environment.TickCount64 (large positive), so the first
+    // cooldown check nowMs-0 always clears. Matches Vehicle's _lastFireMs* pattern. (Do NOT use long.MinValue
+    // — nowMs - long.MinValue overflows and wraps negative, which would fail the first cooldown gate.)
+    private long _lastAttackMs;
+    private bool _attackProfileResolved;
+
+    // Level-scaled fallback / default tuning (used when the creature has no authored combat skill or the
+    // skill has no damage element). Kept intentionally modest so a mob is a threat, not a one-shot.
+    private const float DefaultMeleeAttackRange = 6f;
+    private const float DefaultRangedAttackRange = 38f;
+    private const long DefaultAttackCooldownMs = 1500;
+    private const int AttackBaseDamage = 8;
+    private const int AttackDamagePerLevel = 2;
+    private const int AttackDamageCap = 400;
+
+    /// <summary>
+    /// On-foot creature attack (NpcCombatAi.TickCombat's creature branch). Cooldown-gated on
+    /// <see cref="AttackCooldownMs"/>; computes mitigated damage via the shared
+    /// <see cref="Combat.DamageCalculator.ComputeFixed"/> (armor/resist, no hit-roll), applies it to the
+    /// target (which also aggroes the target onto us via the 2-arg TakeDamage), and — the client-visible
+    /// part — sends the SAME 0x2023 EMSG_Sector_Damage packet vehicle fire uses, but with this creature's
+    /// LOCAL COID as the attacker (Global==false satisfies the client's local-attacker requirement), so
+    /// floaters render and HP drops on the victim. Routes a lethal hit through the existing player-death
+    /// path (SetMurderer + OnDeath), exactly as a vehicle NPC like Gunny does. Gated on the engine master.
+    /// Returns true when an attack actually landed this tick.
+    /// </summary>
+    public bool TryAttack(ClonedObjectBase target, long nowMs)
+    {
+        if (!Npc.NpcEngineToggle.Enabled)
+            return false;
+        if (target == null || target.IsCorpse || IsCorpse || target.IsInvincible)
+            return false;
+
+        EnsureAttackProfile();
+
+        // Cooldown gate on PauseTime (no double-hit within the cooldown window).
+        if (AttackCooldownMs > 0 && nowMs - _lastAttackMs < AttackCooldownMs)
+            return false;
+        _lastAttackMs = nowMs;
+
+        // Deterministic per-tick RNG seeded from the server tick + coid (same pattern as vehicle fire).
+        var rng = new System.Random(unchecked((int)(nowMs ^ ObjectId.Coid)));
+        var dmg = Combat.DamageCalculator.ComputeFixed(target, AttackDamage, AttackDamageType, rng, 0);
+        var dealt = target.TakeDamage(dmg, this);
+        if (dealt <= 0)
+            return false;
+
+        // Client-visible damage: the victim connection is the required recipient (an on-foot creature has
+        // no attacker connection of its own). Reuses the unchanged 0x2023 bytes — only the attacker COID is
+        // a creature and the recipient is the victim (comb-r6 witness-send parity, victim-conn subset).
+        var conn = target.GetSuperCharacter(false)?.OwningConnection;
+        if (conn != null)
+        {
+            var packet = new Packets.Sector.DamagePacket
+            {
+                Attacker = ObjectId,
+                Target = target.ObjectId,
+                Damage = (short)System.Math.Clamp(dealt, 1, (int)short.MaxValue),
+                Primary = true,
+                IsCrit = false,
+            };
+            try { conn.SendGamePacket(packet, skipOpcode: true); }
+            catch { /* never let a send fault break the AI tick */ }
+        }
+
+        // Lethal hit → route through the SAME player-death path a vehicle NPC uses (SetMurderer + OnDeath);
+        // the client drives its own death FX + INC respawn-airlift request (RespawnManager). Murderer=this
+        // creature so death attribution/loot resolve against it. Guarded so a stray double-call can't NRE.
+        if (target.GetCurrentHP() <= 0 && !target.IsCorpse)
+        {
+            target.SetMurderer(this);
+            target.OnDeath(DeathType.Silent);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Populates the attack fields on first combat. Prefers the creature's authored combat skill
+    /// (CreatureSpecific.Skills keyed by the combat AI-state byte = HBAICombatState.Combat), reading the
+    /// cooldown (PauseTime), melee-vs-ranged range (StopsToAttack), skill id, and authentic damage from the
+    /// global skill catalog. Falls back to a level-scaled melee default when there is no clonebase skill
+    /// data, no combat skill, or the skill has no damage element. Idempotent.
+    /// </summary>
+    private void EnsureAttackProfile()
+    {
+        if (_attackProfileResolved)
+            return;
+        _attackProfileResolved = true;
+
+        var spec = (CloneBaseObject as CloneBases.CloneBaseCreature)?.CreatureSpecific;
+        var combatSet = spec != null ? SelectCombatSkillSet(spec) : null;
+
+        if (combatSet is SkillSet s)
+        {
+            AttackSkillId = s.SkillId;
+            AttackCooldownMs = s.PauseTime > 0 ? s.PauseTime : DefaultAttackCooldownMs;
+            // StopsToAttack marks a melee skill (closes to contact); otherwise treat as ranged.
+            AttackRange = s.StopsToAttack ? DefaultMeleeAttackRange : DefaultRangedAttackRange;
+
+            var authored = ResolveSkillDamage(s.SkillId, s.SkillLevel, out var type);
+            if (authored > 0)
+            {
+                AttackDamage = authored;
+                AttackDamageType = type;
+            }
+        }
+
+        // Fill any still-unset field with a level-scaled melee default. Pre-set values (>0) are respected,
+        // which is also how a test can inject explicit range/damage/cooldown for a clonebase-less creature.
+        if (AttackRange <= 0f)
+            AttackRange = DefaultMeleeAttackRange;
+        if (AttackCooldownMs <= 0)
+            AttackCooldownMs = DefaultAttackCooldownMs;
+        if (AttackDamage <= 0)
+        {
+            AttackDamage = LevelScaledAttackDamage();
+            AttackDamageType = 0;
+        }
+
+        // Safety rail: never let a data surprise (a mis-scaled authored skill value) turn a mob into a
+        // one-shot. This is a pre-mitigation cap; live-tune AttackDamageCap if real content needs headroom.
+        AttackDamage = System.Math.Clamp(AttackDamage, 1, AttackDamageCap);
+    }
+
+    /// <summary>
+    /// Picks the creature's combat SkillSet: prefer the combat AI-state list
+    /// (<see cref="Constants.HBAICombatState.Combat"/> = 2), else any non-empty list; within it take the
+    /// highest-<see cref="SkillSet.Weight"/> entry (retail's selection bias). Returns null when there are none.
+    /// </summary>
+    private static SkillSet? SelectCombatSkillSet(CloneBases.Specifics.CreatureSpecific spec)
+    {
+        if (spec.Skills == null || spec.Skills.Count == 0)
+            return null;
+
+        System.Collections.Generic.List<SkillSet> list = null;
+        if (spec.Skills.TryGetValue((byte)Constants.HBAICombatState.Combat, out var combat) && combat is { Count: > 0 })
+            list = combat;
+        else
+            foreach (var kv in spec.Skills)
+                if (kv.Value is { Count: > 0 }) { list = kv.Value; break; }
+
+        if (list == null || list.Count == 0)
+            return null;
+
+        var best = list[0];
+        foreach (var ss in list)
+            if (ss.Weight > best.Weight)
+                best = ss;
+        return best;
+    }
+
+    /// <summary>
+    /// Authentic per-skill attack damage from the global skill catalog. Damage elements are the skill
+    /// Elements whose ElementType low-16 is 0x11..0x16 — the six enumDamageType channels (0x11=physical
+    /// /type0 .. 0x16=type5), per client CVOGSkillModifiers::decodeSkillElements @0x5495f0 →
+    /// decodeDamageFlags @0x549320. Magnitude = ValueBase + ValuePerLevel*SkillLevel; the largest channel
+    /// is taken as the creature's primary attack (mirrors DamageCalculator's primary-type pick). Returns 0
+    /// (→ level-scaled fallback) when skills aren't loaded / the skill has no damage element.
+    /// </summary>
+    private static int ResolveSkillDamage(int skillId, int skillLevel, out int damageType)
+    {
+        damageType = 0;
+        var skills = AssetManager.Instance?.GetAllSkills();
+        if (skills == null || !skills.TryGetValue(skillId, out var skill) || skill?.Elements == null)
+            return 0;
+
+        var bestMag = 0f;
+        foreach (var e in skill.Elements)
+        {
+            var low = e.ElementType & 0xffff;
+            if (low < 0x11 || low > 0x16)
+                continue;
+            var mag = e.ValueBase + e.ValuePerLevel * skillLevel;
+            if (mag > bestMag)
+            {
+                bestMag = mag;
+                damageType = low - 0x11;
+            }
+        }
+
+        return bestMag > 0f ? (int)System.MathF.Round(bestMag) : 0;
+    }
+
+    /// <summary>Level-scaled fallback attack damage (analogous to <see cref="ScaleHealthForLevel"/>): a mob
+    /// is a threat but not a one-shot. TODO: authentic skill-element damage (see <see cref="ResolveSkillDamage"/>)
+    /// is preferred; this only fires when the creature has no combat skill / damage element / loaded catalog.</summary>
+    private int LevelScaledAttackDamage()
+        => System.Math.Clamp(AttackBaseDamage + (Level - 1) * AttackDamagePerLevel, AttackBaseDamage, AttackDamageCap);
+    // ===== end on-foot creature ATTACK fields =====
+
     /// <summary>
     /// Server-side AI runtime state; must remain null for player-controlled <see cref="Character"/>
     /// instances — assign only when `this is not Character`.

@@ -45,6 +45,16 @@ public static class NpcCombatAi
     /// </summary>
     private const float MinStandoff = 14f;
 
+    /// <summary>A CREATURE (on-foot NPC) holds at this fraction of its own attack range before striking.</summary>
+    private const float CreatureCloseFactor = 0.8f;
+
+    /// <summary>
+    /// Melee-contact stop distance (world units) for a creature: below the vehicle <see cref="MinStandoff"/>
+    /// (14) so a melee mob can actually close and land hits, but non-zero so it stops OFF the target's
+    /// exact center (hits land off-center → no ram-through / no ram-kill regression).
+    /// </summary>
+    private const float MeleeContactFloor = 5f;
+
     /// <summary>Distance (world units) at which a returning NPC is considered "home" and resumes patrol.</summary>
     private const float ResumePathRadius = 5f;
 
@@ -137,10 +147,11 @@ public static class NpcCombatAi
 
         var target = entity.Target;
         var (_, weapon) = SelectFiringWeapon(entity);
-        var rangeMax = WeaponRangeMax(weapon);
-        // XZ standoff (Fix 2): stop closing at max(EngageCloseFactor*range, MinStandoff). XZ-only so a
-        // frozen-Y height gap can't inflate the distance and keep the NPC driving into the target's center.
-        var closed = entity.Position.DistXZ(target.Position) <= StandoffDistance(rangeMax);
+        // Attacker-aware standoff (Fix 2 + creature attacks): a creature uses its own AttackRange, a
+        // vehicle its weapon range. XZ-only so a frozen-Y height gap can't inflate the distance and keep
+        // the NPC driving into the target's center.
+        var range = EngagementRange(entity, weapon);
+        var closed = entity.Position.DistXZ(target.Position) <= StandoffDistance(entity, range);
 
         CombatMove(entity, npcAi, target.Position, atRange: closed, dt);
 
@@ -164,20 +175,27 @@ public static class NpcCombatAi
 
         var target = entity.Target;
         var (bit, weapon) = SelectFiringWeapon(entity);
-        var rangeMax = WeaponRangeMax(weapon);
-        // XZ-only range basis (Fix 2): a frozen-Y height gap on sloped terrain must not inflate the
-        // distance past rangeMax (which used to defeat the standoff so the NPC closed into the target).
+        // Attacker-aware range: a creature strikes at its AttackRange, a vehicle at its weapon range.
+        // XZ-only (Fix 2): a frozen-Y height gap on sloped terrain must not inflate the distance past the
+        // range (which used to defeat the standoff so the NPC closed into the target).
+        var range = EngagementRange(entity, weapon);
         var distXZ = entity.Position.DistXZ(target.Position);
-        var inRange = rangeMax <= 0f || distXZ <= rangeMax;      // weapon can reach -> may fire
-        var atStandoff = distXZ <= StandoffDistance(rangeMax);   // close enough -> stop moving & hold
+        var inRange = range <= 0f || distXZ <= range;               // can reach -> may fire/strike
+        var atStandoff = distXZ <= StandoffDistance(entity, range);  // close enough -> stop moving & hold
 
-        // Fire when the target is in weapon range — independent of movement (client parity: FireWeapons
+        // Fire/strike when the target is in range — independent of movement (client parity: FireWeapons
         // runs every tick with a may-fire flag, not gated on whether the NPC also pursued this tick).
         if (entity is Vehicle vehicle && weapon != null && inRange)
         {
             vehicle.SetTargetObject(target);
             vehicle.Firing = bit;
             vehicle.ProcessCombatIfFiring();
+        }
+        else if (entity is Creature creature && inRange && NpcEngineToggle.Enabled)
+        {
+            // On-foot creature (99% of enemies): no firing bit / weapon — deal its melee/ranged attack
+            // directly (cooldown-gated inside). Gated on the engine master so it bails with the levers.
+            creature.TryAttack(target, nowMs);
         }
         else
         {
@@ -529,14 +547,26 @@ public static class NpcCombatAi
     }
 
     /// <summary>
-    /// XZ standoff the NPC holds from its target: the weapon's engage band
-    /// (<see cref="EngageCloseFactor"/> of max range) floored at <see cref="MinStandoff"/> so a
-    /// short-range / unknown-range (rangeMax==0) NPC still parks at a firing distance instead of
-    /// overlapping the target's center. Compared on XZ only (ignore Y) so a frozen-Y height gap on
-    /// sloped terrain can't inflate the distance and defeat the standoff.
+    /// The attacker's own engagement (firing/striking) range: a CREATURE strikes at its
+    /// <see cref="Creature.AttackRange"/> (melee ≈ contact, ranged ≈ its skill range); a VEHICLE reaches
+    /// at its equipped weapon's max range. Drives the inRange fire test in <see cref="TickCombat"/> — a
+    /// creature's AttackRange is always &gt; 0 (EnsureAttackProfile), so inRange isn't trivially true.
     /// </summary>
-    private static float StandoffDistance(float rangeMax)
-        => System.Math.Max(rangeMax * EngageCloseFactor, MinStandoff);
+    internal static float EngagementRange(ClonedObjectBase entity, Weapon weapon)
+        => entity is Creature creature ? creature.EngagementAttackRange : WeaponRangeMax(weapon);
+
+    /// <summary>
+    /// XZ standoff the attacker holds from its target. A CREATURE closes to
+    /// <see cref="CreatureCloseFactor"/> of its attack range, floored at <see cref="MeleeContactFloor"/>
+    /// (5) — so a melee mob parks just off the target's center and lands hits (well inside the 14u vehicle
+    /// floor that used to hold it too far). A VEHICLE holds at <see cref="EngageCloseFactor"/> of weapon
+    /// range floored at <see cref="MinStandoff"/> (14), the anti-ram firing distance. Compared XZ-only so a
+    /// frozen-Y height gap can't inflate the distance and defeat the standoff.
+    /// </summary>
+    internal static float StandoffDistance(ClonedObjectBase entity, float range)
+        => entity is Creature
+            ? System.Math.Max(range * CreatureCloseFactor, MeleeContactFloor)
+            : System.Math.Max(range * EngageCloseFactor, MinStandoff);
 
     private static float GetPatrolDistance(ClonedObjectBase entity) => entity switch
     {
