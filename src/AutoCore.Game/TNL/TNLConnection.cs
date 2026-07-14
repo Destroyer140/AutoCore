@@ -31,6 +31,17 @@ public partial class TNLConnection : GhostConnection
     public Account Account { get; set; }
     public Character CurrentCharacter { get; set; }
 
+    // SCAR NPC-AI/ghost seam placeholders (#14/#15) — inert unless EnableNpcAiEngine; easy to delete.
+    /// <summary>Test-only override for the foreign-vehicle initial ghost mask (recovery harness).</summary>
+    public ulong? ForeignVehicleInitialMaskOverrideForTests { get; set; }
+
+    /// <summary>
+    /// Placeholder for the reghost-owner experiment: whether the foreign owner block should be
+    /// suppressed on this connection's next pack for the given coid. Always false until that
+    /// experiment is ported.
+    /// </summary>
+    public bool ShouldSuppressForeignOwnerOnPack(long coid) => false;
+
     /// <summary>True after TransferFromGlobalStage3 completes — client local character (+0xe98) exists.</summary>
     private bool _sectorStage3Complete;
     internal bool IsSectorStage3Complete => _sectorStage3Complete;

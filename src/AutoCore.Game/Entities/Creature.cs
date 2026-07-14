@@ -25,6 +25,60 @@ public class Creature : SimpleObject
     public int SpawnSlot { get; set; } = -1;
     public byte Level { get; set; } = 1;
 
+    // ===== SCAR NPC-AI/ghost seam placeholders (#14/#15) — inert unless EnableNpcAiEngine; easy to delete. =====
+    /// <summary>Ghost AI state byte sent under the creature StateMask (see HBAICombatState); wire gated by EnableAiStateWire.</summary>
+    public byte AiCombatState { get; set; }
+
+    public long CoidCurrentPath { get; set; } = -1;
+    public float PatrolDistance { get; set; }
+    public bool PathReversing { get; set; }
+
+    /// <summary>
+    /// Server-side AI runtime state; must remain null for player-controlled <see cref="Character"/>
+    /// instances — assign only when `this is not Character`.
+    /// </summary>
+    public Npc.NpcAiState NpcAi
+    {
+        get => _npcAi;
+        set
+        {
+            if (value != null && this is Character)
+                throw new System.InvalidOperationException("NpcAi must remain null for player-controlled Character instances.");
+
+            _npcAi = value;
+        }
+    }
+    private Npc.NpcAiState _npcAi;
+
+    /// <summary>
+    /// Whether interacting with this NPC can open the mission dialog. Wired to our real mission-giver
+    /// determination (any authored mission whose giver NPC CBID matches this creature); cached on first
+    /// read and settable for tests. Only read on the interest/ghost-priority paths (engine-on).
+    /// </summary>
+    private bool? _isMissionGiver;
+    public bool IsMissionGiver
+    {
+        get => _isMissionGiver ??=
+            AssetManager.Instance != null
+            && AssetManager.Instance.GetAllMissions().Any(m => m.NPC == CBID);
+        set => _isMissionGiver = value;
+    }
+
+    /// <summary>
+    /// Applies a server-authoritative pose/velocity/target update (NPC movement tick) and marks the
+    /// ghost's PositionMask dirty. Safe to call before the ghost exists.
+    /// </summary>
+    public void ApplyServerMove(Vector3 position, Quaternion rotation, Vector3 velocity, Vector3 targetPosition)
+    {
+        Position = position;
+        Rotation = rotation;
+        Velocity = velocity;
+        TargetPosition = targetPosition;
+
+        Ghost?.SetMaskBits(GhostObject.PositionMask);
+    }
+    // ===== end SCAR seam =====
+
     public Creature()
         : base(GraphicsObjectType.GraphicsPhysics)
     {
@@ -80,6 +134,17 @@ public class Creature : SimpleObject
 
         if (packet is CreateCharacterPacket)
             return;
+
+        // SCAR seam (#14/#15): feed the extended CreateCreature fields from our real spawn values.
+        // Only emitted on the wire when EnableCreateCreatureExtended is on (gated inside the packet).
+        if (packet is CreateCreaturePacket creaturePacket)
+        {
+            creaturePacket.EnhancementId = EnhancementId;
+            creaturePacket.Level = Level;
+            creaturePacket.IsElite = IsElite;
+            creaturePacket.DoesntCountAsSummon = false;
+            // CoidCurrentVehicle is set by the caller (foreign vehicle scope) when linking to a chassis.
+        }
     }
 
     public override void CreateGhost()

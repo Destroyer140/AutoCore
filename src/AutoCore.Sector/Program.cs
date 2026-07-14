@@ -45,6 +45,10 @@ public class Program : ExitableProgram
         Server.InitConsole();
         Server.Setup(config);
 
+        // Apply wire-isolation levers (JSON next to exe + env overrides) once, before the sector runs.
+        // Master EnableNpcAiEngine defaults OFF → server boots byte-identical to comb-r2 (#14/#15).
+        AutoCore.Game.Diagnostics.WireIsolationLevers.ApplyFromEnvironmentAndConfigFiles();
+
         if (!AssetManager.Instance.Initialize(config.GamePath, ServerType.Sector, false))
         {
             Logger.WriteLog(LogType.Error, "Unable to initialize Asset Manager! Check the GamePath configuration.");

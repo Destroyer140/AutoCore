@@ -12,6 +12,12 @@ using AutoCore.Game.TNL.Ghost;
 
 public partial class Character : Creature
 {
+    // SCAR NPC-AI/ghost seam placeholders (#14/#15) — inert unless EnableNpcAiEngine; easy to delete.
+    /// <summary>
+    /// Per-character map/continent presence ledger backing the interest scope + grid bookkeeping.
+    /// </summary>
+    public CharacterMapPresence MapPresence { get; } = new();
+
     #region Properties
     #region Database Character Data
     private CharacterData DBData { get; set; }

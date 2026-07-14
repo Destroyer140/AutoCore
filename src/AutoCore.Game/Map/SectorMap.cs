@@ -15,6 +15,31 @@ using AutoCore.Utils;
 
 public class SectorMap
 {
+    // ===== SCAR interest/scope levers + infra (#14/#15) — grafted onto OUR SectorMap. =====
+    /// <summary>Isolation lever: foreign global vehicles CreateVehicle + ObjectInScope. Local vehicle unaffected.</summary>
+    public static bool ScopeGlobalVehicles { get; set; } = true;
+    /// <summary>Isolation lever: CreateVehicle for foreign global vehicles (may still ghost).</summary>
+    public static bool ScopeGlobalVehicleCreate { get; set; } = true;
+    /// <summary>Foreign global ObjectInScope (ghost) only. OFF by default (retail crash risk).</summary>
+    public static bool ScopeGlobalVehicleGhost { get; set; } = false;
+    /// <summary>
+    /// Renamed from SCAR's <c>SendGroupReactionCall</c> bool to dodge our <see cref="SendGroupReactionCall"/>
+    /// METHOD name. When false the method early-returns without emitting 0x206C.
+    /// </summary>
+    public static bool EmitGroupReactionCall { get; set; } = true;
+    /// <summary>Route scope via PerformScopeQuery/InterestSelector (true) vs legacy ObjectsInRange (false, default).</summary>
+    public static bool EnableInterestScopeQuery { get; set; } = false;
+
+    /// <summary>NPC creatures/vehicles currently on this map with an active <see cref="Npc.NpcAiState"/>.</summary>
+    public List<ClonedObjectBase> NpcAiEntities { get; } = new();
+    /// <summary>Live <see cref="Character"/> count on this map, maintained by EnterMap/LeaveMap.</summary>
+    public int PlayerCount { get; private set; }
+    /// <summary>Live players on this map, maintained by EnterMap/LeaveMap. Tier-1 scope: always ghosted.</summary>
+    public List<Character> Players { get; } = new();
+    /// <summary>XZ spatial index of the map's entities, maintained by EnterMap/LeaveMap.</summary>
+    public SpatialHashGrid Grid { get; private set; } = new();
+    // ===== end SCAR interest infra =====
+
     public int ContinentId { get; }
     public long LocalCoidCounter { get; set; }
     public MapData MapData { get; private set; }
@@ -60,6 +85,16 @@ public class SectorMap
         typeof(SectorMap).GetField($"<{nameof(Reactions)}>k__BackingField",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
             .SetValue(map, new Dictionary<TFID, Reaction>());
+        // SCAR seam (#14/#15): GetUninitializedObject skips field initializers — set the interest infra too.
+        typeof(SectorMap).GetField($"<{nameof(NpcAiEntities)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, new List<ClonedObjectBase>());
+        typeof(SectorMap).GetField($"<{nameof(Players)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, new List<Character>());
+        typeof(SectorMap).GetField($"<{nameof(Grid)}>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(map, new SpatialHashGrid());
 
         map.LocalCoidCounter = mapData.HighestCoid + 1;
         return map;
@@ -314,7 +349,50 @@ public class SectorMap
         if (clonedObject is Reaction reaction)
             Reactions.Add(reaction.ObjectId, reaction);
 
+        // SCAR seam (#14/#15): interest bookkeeping (pure data, no wire). Maintained unconditionally so a
+        // live engine flip needs no re-population; scope routing is separately gated by EnableInterestScopeQuery.
+        if (clonedObject is Character character)
+        {
+            PlayerCount++;
+            Players.Add(character);
+            character.MapPresence.EnsureContinent(ContinentId);
+        }
+
+        if (HasNpcAi(clonedObject))
+            NpcAiEntities.Add(clonedObject);
+
+        Grid.Add(clonedObject);
+
         Objects.Add(clonedObject.ObjectId, clonedObject);
+    }
+
+    /// <summary>True when a Creature/Vehicle carries a live server-side AI state (NPC.md).</summary>
+    private static bool HasNpcAi(ClonedObjectBase clonedObject)
+    {
+        return clonedObject switch
+        {
+            Creature creature => creature.NpcAi != null,
+            Vehicle vehicle => vehicle.NpcAi != null,
+            _ => false
+        };
+    }
+
+    /// <summary>
+    /// Resolves a map path (ObjectTemplate type 70 MapPathTemplate) from the header Templates table by COID.
+    /// </summary>
+    public bool TryGetMapPath(long coid, out MapPathTemplate mapPath)
+    {
+        mapPath = null;
+        if (coid <= 0)
+            return false;
+
+        if (MapData.Templates.TryGetValue(coid, out var template) && template is MapPathTemplate found)
+        {
+            mapPath = found;
+            return true;
+        }
+
+        return false;
     }
 
     public void LeaveMap(ClonedObjectBase clonedObject)
@@ -336,6 +414,17 @@ public class SectorMap
 
         if (clonedObject is Reaction reaction)
             Reactions.Remove(reaction.ObjectId);
+
+        // SCAR seam (#14/#15): mirror the EnterMap interest bookkeeping.
+        if (clonedObject is Character character)
+        {
+            if (PlayerCount > 0)
+                PlayerCount--;
+            Players.Remove(character);
+        }
+
+        NpcAiEntities.Remove(clonedObject);
+        Grid.Remove(clonedObject);
 
         Objects.Remove(clonedObject.ObjectId);
 
@@ -364,6 +453,96 @@ public class SectorMap
             return true;
         });
     }
+
+    // ===== SCAR interest scope query (#14/#15) — grafted onto OUR SectorMap. =====
+    // Reusable per-map scratch buffers (single-threaded on the sector loop; not thread-safe by design).
+    private readonly List<ClonedObjectBase> _scopeNearby = new();
+    private readonly List<ClonedObjectBase> _scopeMissionGivers = new();
+    private readonly List<ClonedObjectBase> _scopeSelected = new();
+
+    /// <summary>
+    /// Scope selection for one connection. Delegated to by <see cref="GhostCharacter.PerformScopeQuery"/>.
+    /// When <see cref="EnableInterestScopeQuery"/> is false (default), reproduces the comb-r2 legacy
+    /// scope-everything path EXACTLY (byte-identical wire). When true, runs distance/tier interest
+    /// management via the spatial grid + <see cref="InterestSelector"/>.
+    ///
+    /// NOTE: SCAR's full foreign-NPC-vehicle create/reghost/owner-attach machinery (which needs a large
+    /// TNLConnection foreign-vehicle tracking surface + ForeignNpcDriverWire owner-attach) is intentionally
+    /// NOT ported here — it is the Phase-4 experiment. Foreign global vehicles are gated on
+    /// <see cref="ScopeGlobalVehicles"/>/<see cref="ScopeGlobalVehicleGhost"/> as in the legacy path.
+    /// </summary>
+    public void PerformScopeQuery(GhostObject scopeObject, Character self, global::TNL.Entities.GhostConnection connection)
+    {
+        if (!EnableInterestScopeQuery)
+        {
+            // Legacy comb-r2 scope: everything ObjectsInRange except own char + own vehicle ghost.
+            var ownCharGhost = self?.Ghost;
+            var ownVehGhost = self?.CurrentVehicle?.Ghost;
+            foreach (var ghost in ObjectsInRange(scopeObject))
+            {
+                if (ghost == ownCharGhost || ghost == ownVehGhost)
+                    continue;
+                connection.ObjectInScope(ghost);
+            }
+
+            return;
+        }
+
+        ArgumentNullException.ThrowIfNull(self);
+        ArgumentNullException.ThrowIfNull(connection);
+
+        var center = self.CurrentVehicle?.Position ?? self.Position;
+        var queryRadius = Math.Max(InterestSelector.BaseScopeDropRadius, InterestSelector.MissionGiverDropRadius);
+        Grid.QueryRadius(center, queryRadius, _scopeNearby);
+
+        _scopeMissionGivers.Clear();
+        foreach (var entity in _scopeNearby)
+        {
+            if (entity is Creature { IsMissionGiver: true } and not Character)
+                _scopeMissionGivers.Add(entity);
+        }
+
+        // List<Character> flows in as IReadOnlyList<ClonedObjectBase> via covariance — no copy.
+        InterestSelector.Select(
+            self,
+            center,
+            ContinentObject.IsTown,
+            Players,
+            _scopeMissionGivers,
+            _scopeNearby,
+            entity => entity.Ghost != null && entity.Ghost.IsGhostedTo(connection),
+            _scopeSelected);
+
+        foreach (var entity in _scopeSelected)
+        {
+            var ghost = entity.Ghost;
+            if (ghost == null)
+                continue;
+
+            // The local vehicle has already been constructed by CreateVehicleExtended. Re-sending
+            // GhostVehicle's initial clears the client's wheelset and crashes the renderer.
+            if (entity is Vehicle localVehicle && IsLocalPlayerVehicle(localVehicle, self))
+                continue;
+
+            var foreignGlobalVehicle = entity is Vehicle veh
+                && entity.ObjectId.Global
+                && !IsLocalPlayerVehicle(veh, self);
+
+            if (foreignGlobalVehicle && (!ScopeGlobalVehicles || !ScopeGlobalVehicleGhost))
+                continue;
+
+            connection.ObjectInScope(ghost);
+        }
+    }
+
+    /// <summary>True when <paramref name="vehicle"/> is the scoping character's current vehicle.</summary>
+    internal static bool IsLocalPlayerVehicle(Vehicle vehicle, Character self)
+    {
+        if (vehicle == null || self == null)
+            return false;
+        return ReferenceEquals(vehicle, self.CurrentVehicle);
+    }
+    // ===== end SCAR interest scope query =====
 
     // Cascade cycle guard: some map reaction networks are cyclic (e.g. map 694 8278->8279->8280->8278
     // via Activate->trigger->Activate). Each HandleActivateCascade -> TriggerReactions re-entry restarts
@@ -425,6 +604,10 @@ public class SectorMap
         IReadOnlyList<long> reactionCoids,
         bool singleClientOnly = false)
     {
+        // SCAR seam (#14/#15): renamed lever shim. Delete if the lever proves unnecessary.
+        if (!EmitGroupReactionCall)
+            return;
+
         if (conn is null || activator is null || reactionCoids.Count == 0)
             return;
 

@@ -101,6 +101,11 @@ public class Program : ExitableProgram
         }
 
         SectorServer.Setup(sectorConfig);
+
+        // Apply wire-isolation levers (JSON next to exe + env overrides) once, before the sector runs.
+        // Master EnableNpcAiEngine defaults OFF → server boots byte-identical to comb-r2 (#14/#15).
+        AutoCore.Game.Diagnostics.WireIsolationLevers.ApplyFromEnvironmentAndConfigFiles();
+
         if (!SectorServer.Start())
         {
             Logger.WriteLog(LogType.Error, "Unable to start the Sector server!");

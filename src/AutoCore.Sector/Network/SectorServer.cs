@@ -64,6 +64,29 @@ public partial class SectorServer : BaseServer, ILoopable
             if (Interface == null)
                 return;
 
+            // [ADOPTION GATE] Master OFF (default) → skip the entire adopted NPC-AI/ghost/pose engine so
+            // MainLoop stays byte/cadence-identical to comb-r2. Our unconditional heartbeat above
+            // (Timer/TriggerManager/SpawnManager) and the SectorCombatTick fold below are untouched.
+            // Delete the `if` (keep the body) once #14/#15 is validated always-on.
+            if (AutoCore.Game.Npc.NpcEngineToggle.Enabled)
+            {
+                MapManager.Instance.RebucketAllGrids();
+                if (AutoCore.Game.Diagnostics.WireIsolationLevers.EnableNpcAiTick)
+                    MapManager.Instance.TickNpcs(System.Environment.TickCount64, (float)delta / 1000f);
+                MapManager.Instance.ForcePathVehiclePoseDirty();
+
+                // Per-connection player-vehicle pose dead-reckoning (isolated per COID; additive to combat fold).
+                var poseDt = SectorPlayerPoseTick.ClampPoseDtSeconds(delta);
+                var poseEntries = new List<(long Coid, Action AdvancePose)>(Interface.MapConnections.Count);
+                foreach (var kvp in Interface.MapConnections)
+                {
+                    var poseConn = kvp.Value;
+                    var poseCoid = poseConn != null ? poseConn.GetPlayerCOID() : kvp.Key;
+                    poseEntries.Add((poseCoid, () => poseConn?.CurrentCharacter?.CurrentVehicle?.AdvanceNetworkPose(poseDt)));
+                }
+                SectorPlayerPoseTick.ProcessAll(poseEntries);
+            }
+
             Interface.Pulse();
 
             // Server-side combat tick: decouple firing from VehicleMoved packet arrival rate.

@@ -120,6 +120,16 @@ public abstract class ClonedObjectBase
         return 0;
     }
 
+    // SCAR NPC-AI/ghost seam placeholder (#14/#15) — aggro-on-hit hook. Only the 2-arg path fires
+    // NpcCombatAi.OnDamaged; existing 1-arg callers stay behavior-identical. Inert without NpcAi entities.
+    public int TakeDamage(int damage, ClonedObjectBase attacker)
+    {
+        var applied = TakeDamage(damage);
+        if (attacker != null)
+            AutoCore.Game.Npc.NpcCombatAi.OnDamaged(this, attacker);
+        return applied;
+    }
+
     public virtual Character GetAsCharacter() => null;
     public virtual Creature GetAsCreature() => null;
     public virtual Vehicle GetAsVehicle() => null;

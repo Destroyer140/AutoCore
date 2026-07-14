@@ -53,6 +53,143 @@ public class Vehicle : SimpleObject
     public int TemplateId { get; private set; } = -1;
     public WheelSet WheelSet { get; private set; }
 
+    // ===== SCAR NPC-AI/ghost seam placeholders (#14/#15) — inert unless EnableNpcAiEngine; easy to delete. =====
+    /// <summary>Spawn-owner coid for a template/spawned AI vehicle. -1 = none. Wire is gated by EnableTemplateSpawnWire.</summary>
+    public long SpawnOwnerCoid { get; set; } = -1;
+
+    /// <summary>Assigned patrol/road path coid (-1 = none). Path wire block is gated by EnablePathWire.</summary>
+    public long CoidCurrentPath { get; set; } = -1;
+    public int ExtraPathId { get; set; } = -1;
+    public float PatrolDistance { get; set; }
+    public bool PathReversing { get; set; }
+    public bool PathIsRoad { get; set; }
+
+    /// <summary>Server-side AI runtime state for a driven NPC vehicle. Null for player vehicles.</summary>
+    public Npc.NpcAiState NpcAi { get; set; }
+
+    /// <summary>Adapter: SCAR GhostVehicle reads CurrentHeat/CurrentShield; our current-pool fields are Heat/Shield.</summary>
+    public int CurrentHeat => Heat;
+    public int CurrentShield => Shield;
+
+    /// <summary>Minimum linear/angular speed that arms network-pose extrapolation.</summary>
+    internal const float NetworkPoseMotionEpsilon = 0.05f;
+
+    /// <summary>
+    /// Dead-reckons this vehicle's pose for one sector tick so TNL keep-dirty rebroadcasts an
+    /// advancing pose between C2S VehicleMoved packets. Safe before the ghost exists. Returns true
+    /// when the pose moved. dt must be in (0,1).
+    /// </summary>
+    public bool AdvanceNetworkPose(float dt)
+    {
+        if (dt <= 0f || dt >= 1f)
+            return false;
+
+        if (IsCorpse)
+            return false;
+
+        var v = Velocity;
+        var w = AngularVelocity;
+        var speedSq = (v.X * v.X) + (v.Y * v.Y) + (v.Z * v.Z);
+        var angSq = (w.X * w.X) + (w.Y * w.Y) + (w.Z * w.Z);
+        var eps = NetworkPoseMotionEpsilon;
+        if (speedSq <= eps * eps && angSq <= eps * eps)
+            return false;
+
+        if (speedSq > eps * eps)
+        {
+            Position = new Vector3(
+                Position.X + (v.X * dt),
+                Position.Y + (v.Y * dt),
+                Position.Z + (v.Z * dt));
+        }
+
+        if (MathF.Abs(w.Y) > eps)
+        {
+            var half = w.Y * dt * 0.5f;
+            var yawDelta = new Quaternion(0f, MathF.Sin(half), 0f, MathF.Cos(half));
+            Rotation = MultiplyNetworkPoseQuaternion(yawDelta, Rotation);
+        }
+
+        Ghost?.SetMaskBits(GhostObject.PositionMask);
+        return true;
+    }
+
+    private static Quaternion MultiplyNetworkPoseQuaternion(Quaternion a, Quaternion b)
+    {
+        return new Quaternion(
+            (a.W * b.X) + (a.X * b.W) + (a.Y * b.Z) - (a.Z * b.Y),
+            (a.W * b.Y) - (a.X * b.Z) + (a.Y * b.W) + (a.Z * b.X),
+            (a.W * b.Z) + (a.X * b.Y) - (a.Y * b.X) + (a.Z * b.W),
+            (a.W * b.W) - (a.X * b.X) - (a.Y * b.Y) - (a.Z * b.Z));
+    }
+
+    /// <summary>
+    /// Applies a server-authoritative pose/velocity update (NPC movement tick) and marks the ghost's
+    /// PositionMask dirty. Safe before the ghost exists. When dt &gt; 0, fills angular velocity /
+    /// steering / acceleration from the previous pose for smoother client interpolation.
+    /// </summary>
+    public void ApplyServerMove(Vector3 position, Quaternion rotation, Vector3 velocity, float dt = 0f)
+    {
+        if (dt > 0f && dt < 1f)
+        {
+            var prevYaw = YawFromNetworkPoseQuaternion(Rotation);
+            var nextYaw = YawFromNetworkPoseQuaternion(rotation);
+            var dYaw = NormalizeNetworkPoseRadians(nextYaw - prevYaw);
+            AngularVelocity = new Vector3(0f, dYaw / dt, 0f);
+            Steering = Math.Clamp(dYaw / (MathF.PI * 0.25f * Math.Max(dt, 1e-3f)) * dt, -1f, 1f);
+
+            var nextSpeed = MathF.Sqrt((velocity.X * velocity.X) + (velocity.Y * velocity.Y) + (velocity.Z * velocity.Z));
+            Acceleration = nextSpeed > 0.05f ? 1f : 0f;
+        }
+        else
+        {
+            AngularVelocity = default;
+        }
+
+        Position = position;
+        Rotation = rotation;
+        Velocity = velocity;
+
+        if (!ShouldSuppressPatrolPoseGhost())
+            Ghost?.SetMaskBits(GhostObject.PositionMask);
+    }
+
+    /// <summary>
+    /// True when continuous pose ghosting should be withheld so the retail client can drive the
+    /// vehicle along its assigned path at frame rate (gated by GhostVehicle.EnableClientSidePathVisual).
+    /// </summary>
+    internal bool ShouldSuppressPatrolPoseGhost()
+    {
+        if (!GhostVehicle.EnableClientSidePathVisual)
+            return false;
+        if (CoidCurrentPath <= 0)
+            return false;
+        return NpcAi == null || NpcAi.CombatState == HBAICombatState.IdlePatrol;
+    }
+
+    private static float YawFromNetworkPoseQuaternion(Quaternion q)
+    {
+        var siny = 2f * ((q.W * q.Y) + (q.X * q.Z));
+        var cosy = 1f - (2f * ((q.Y * q.Y) + (q.X * q.X)));
+        return MathF.Atan2(siny, cosy);
+    }
+
+    private static float NormalizeNetworkPoseRadians(float a)
+    {
+        while (a > MathF.PI)
+            a -= MathF.PI * 2f;
+        while (a < -MathF.PI)
+            a += MathF.PI * 2f;
+        return a;
+    }
+
+    /// <summary>Test hook: stamps angular velocity without going through ApplyServerMove.</summary>
+    internal void SetAngularVelocityForTests(Vector3 angularVelocity) => AngularVelocity = angularVelocity;
+
+    /// <summary>Test hook: stamps linear velocity without going through ApplyServerMove.</summary>
+    internal void SetVelocityForTests(Vector3 velocity) => Velocity = velocity;
+    // ===== end SCAR seam =====
+
     // --- Live combat pools (v271): server-authoritative CURRENT values. Shield soaks damage before HP;
     // heat builds on weapon fire and locks firing at max (overheat); power is a skill reservoir (drained
     // later by the Commando last-stand). The client derives MAX heat/power itself from the equipped
@@ -897,11 +1034,24 @@ public class Vehicle : SimpleObject
                 WeaponRear.WriteToPacket(vehiclePacket.CreateWeapons[2]);
             }
 
-            vehiclePacket.CurrentPathId = -1;
-            vehiclePacket.ExtraPathId = 0;
-            vehiclePacket.PatrolDistance = 0.0f;
-            vehiclePacket.PathReversing = false;
-            vehiclePacket.PathIsRoad = false;
+            // SCAR seam (#14): keep the create-buffer path fields at the comb-r2 literals unless the
+            // master + path-wire levers are on and a real path is assigned (byte-identical when off).
+            if (Npc.NpcEngineToggle.Enabled && GhostVehicle.EnablePathWire && CoidCurrentPath > 0)
+            {
+                vehiclePacket.CurrentPathId = (int)CoidCurrentPath;
+                vehiclePacket.ExtraPathId = ExtraPathId;
+                vehiclePacket.PatrolDistance = PatrolDistance;
+                vehiclePacket.PathReversing = PathReversing;
+                vehiclePacket.PathIsRoad = PathIsRoad;
+            }
+            else
+            {
+                vehiclePacket.CurrentPathId = -1;
+                vehiclePacket.ExtraPathId = 0;
+                vehiclePacket.PatrolDistance = 0.0f;
+                vehiclePacket.PathReversing = false;
+                vehiclePacket.PathIsRoad = false;
+            }
             vehiclePacket.TemplateId = -1;
             vehiclePacket.MurdererCoid = -1L;
             vehiclePacket.WeaponsCBID[0] = WeaponFront?.CBID ?? -1;
@@ -1363,7 +1513,8 @@ public class Vehicle : SimpleObject
         if (result.Miss || result.Damage <= 0)
             return (0, false);
 
-        var actualDamage = tgt.TakeDamage(result.Damage);
+        // SCAR seam (#14): pass the attacker so NPCs aggro their attacker (inert without NpcAi).
+        var actualDamage = tgt.TakeDamage(result.Damage, this);
 
         if (actualDamage <= 0)
         {

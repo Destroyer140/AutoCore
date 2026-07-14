@@ -6,6 +6,8 @@ using AutoCore.Game.Map;
 using AutoCore.Game.Packets.Sector;
 using AutoCore.Game.Structures;
 using AutoCore.Game.TNL;
+using AutoCore.Game.TNL.Ghost;
+using AutoCore.Game.Npc;
 using AutoCore.Utils;
 using AutoCore.Utils.Memory;
 
@@ -112,6 +114,53 @@ public class MapManager : Singleton<MapManager>
             return false;
         }
     }
+
+    // ===== SCAR NPC-AI/ghost engine tick leaves (#14/#15) — only called under NpcEngineToggle.Enabled. =====
+    /// <summary>Re-home entities that drifted grid cells since the last tick, across every loaded map.</summary>
+    public void RebucketAllGrids()
+    {
+        foreach (var map in SectorMaps.Values)
+            map.Grid.RebucketSweep();
+    }
+
+    /// <summary>Advance server-side NPC AI once per sector tick. Only maps with live players are ticked.</summary>
+    public void TickNpcs(long nowMs, float deltaSeconds)
+    {
+        foreach (var map in SectorMaps.Values)
+        {
+            if (map.PlayerCount > 0)
+                NpcTicker.Tick(map, nowMs, deltaSeconds);
+        }
+    }
+
+    /// <summary>Force PositionMask dirty on every ghosted pathing NPC vehicle so pose keeps streaming.</summary>
+    public int ForcePathVehiclePoseDirty()
+    {
+        var n = 0;
+        foreach (var map in SectorMaps.Values)
+        {
+            if (map.PlayerCount <= 0)
+                continue;
+
+            foreach (var entity in map.NpcAiEntities)
+            {
+                if (entity is not Vehicle vehicle)
+                    continue;
+                if (vehicle.CoidCurrentPath <= 0 || vehicle.Ghost == null)
+                    continue;
+                if (vehicle.IsCorpse)
+                    continue;
+                if (vehicle.Ghost.GetFirstObjectRef() == null)
+                    continue;
+
+                vehicle.Ghost.SetMaskBits(GhostObject.PositionMask);
+                n++;
+            }
+        }
+
+        return n;
+    }
+    // ===== end SCAR engine tick leaves =====
 
     public SectorMap GetMap(int continentId)
     {
